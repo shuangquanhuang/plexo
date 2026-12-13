@@ -504,6 +504,22 @@ test.describe('speed-aware growth (LaneControl-style)', () => {
     ).toEqual([])
   })
 
+  test('longTransfer freezes all climb once at the warm floor', () => {
+    const mib = 1024 * 1024
+    const controller = new ConcurrencyController(BULK_MAX_STREAMS_PER_NETWORK, true, () => Infinity, {
+      softFreeze: true,
+      longTransfer: true
+    })
+    controller.prefer('a', BULK_WARM_STREAMS, 60 * mib)
+    expect(
+      controller.tick({
+        now: 1_000,
+        networks: [network('a', BULK_WARM_STREAMS, { bytesPerSec: 60 * mib })],
+        spareWork: 1000
+      })
+    ).toEqual([])
+  })
+
   test('softFreeze allows climb at bestLimit but freezes sustained under past it', () => {
     const mib = 1024 * 1024
     const climb = new ConcurrencyController(BULK_MAX_STREAMS_PER_NETWORK, true, () => Infinity, {

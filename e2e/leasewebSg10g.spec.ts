@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { expect, test, type PlexoApp } from './fixtures'
+import { expect, test } from './fixtures'
 
 /** One-shot 10000mb Leaseweb SG check after 1000mb mean ≥185. */
 const HOST = 'http://speedtest.sin1.sg.leaseweb.net'
@@ -91,7 +91,8 @@ test.describe('Leaseweb Singapore 10000mb @speed', () => {
     // eslint-disable-next-line no-console
     console.log('[leaseweb-sg-10g]', JSON.stringify(report))
     expect(state.status).toBe('completed')
-    // Soft log only — hard >200 stays on 1000mb e2e.
+    // Same acceptance bar as 1000mb: transfer mean > 190 MB/s.
+    expect(Number(report.meanMBps), '10000mb.bin transfer mean MB/s').toBeGreaterThan(190)
     // eslint-disable-next-line no-console
     console.log(
       `[leaseweb-sg-10g] mean=${report.meanMBps} peak=${report.peakObservedMBps} streams=${peakStreams}`

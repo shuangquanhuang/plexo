@@ -38,6 +38,12 @@ export const ETH_HANDOFF_BOOST = 1.35
 /** Healthy cross-NIC wait before considering a lagging holder (ms). */
 export const PARTIAL_HEDGE_MS = 400
 
+/**
+ * Wi-Fi Range budget as a fraction of batchTargetBytes. Slightly smaller wifi shards keep
+ * handoff hot and let Eth take more of the pipe (PB rejected fixed 4 MiB wifi caps — this scales).
+ */
+export const WIFI_BATCH_SCALE = 0.75
+
 /** PB TargetSeconds for Range batching, clamped. */
 export function targetSeconds(latencyMs = 15, bulkHot = false): number {
   let target = latencyMs >= 1000 ? 0.45 : Math.min(0.7, Math.max(0.45, 0.41 + latencyMs * 0.003))

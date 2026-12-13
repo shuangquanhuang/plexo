@@ -230,6 +230,11 @@ export type ConcurrencyOptions = {
    * the 191 sweet spot (~9–11 total).
    */
   softFreeze?: boolean
+  /**
+   * ≥2 GiB multi-homed: stop all climb past BULK_WARM (paid or under). Keeps 10g peakStreams
+   * near 8–11 with standby, without lowering BULK_MAX (1000mb still uses softFreeze only).
+   */
+  longTransfer?: boolean
 }
 
 export class ConcurrencyController {
@@ -243,6 +248,7 @@ export class ConcurrencyController {
   /** Earliest snapshot.now (ms) another NIC may open a +1 trial (PB nextTrial stagger). */
   private nextTrialAt = 0
   private readonly softFreeze: boolean
+  private readonly longTransfer: boolean
 
   constructor(
     /** The most streams a network may run. */
@@ -254,6 +260,7 @@ export class ConcurrencyController {
     options: ConcurrencyOptions = {}
   ) {
     this.softFreeze = options.softFreeze === true
+    this.longTransfer = options.longTransfer === true
   }
 
   tick(snapshot: Snapshot): Action[] {
@@ -277,13 +284,15 @@ export class ConcurrencyController {
       }
       const ceiling = this.limit(id)
       const laneForStandby = this.lane(id)
-      // Disciplined HOT standby: full hot extra only near the proven best; past that, cold +1
-      // so dual-NIC stall bursts cannot inflate peakStreams toward 19.
+      // Disciplined HOT standby: full hot extra only near the proven best; past that, cold +1.
+      // Long transfers never take HOT+2 — dual stall + climb was peaking 13–14 on 10g.
       const standby =
         network.stalled && !diskHolds
-          ? streams <= laneForStandby.bestLimit + 1
-            ? hotStandbyExtra(network.bytesPerSec ?? 0)
-            : STANDBY_EXTRA
+          ? this.longTransfer
+            ? STANDBY_EXTRA
+            : streams <= laneForStandby.bestLimit + 1
+              ? hotStandbyExtra(network.bytesPerSec ?? 0)
+              : STANDBY_EXTRA
           : 0
       const allowed = ceiling + standby
       if (streams > allowed) {
@@ -425,6 +434,9 @@ export class ConcurrencyController {
       }
       return Math.min(streams, room, warmTarget - streams)
     }
+
+    // 10g-class: stay at the warm floor (+standby elsewhere). Paid climb here pushed peaks to 13–14.
+    if (this.longTransfer && streams >= BULK_WARM_STREAMS) return 0
 
     // Already near line rate: further streams usually lower mean (Leaseweb SG regression at 16+).
     if (bytesPerSec >= SATURATED_BYTES_PER_SEC) {

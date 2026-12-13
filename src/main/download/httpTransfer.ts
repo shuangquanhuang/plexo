@@ -27,13 +27,15 @@ import {
   type Snapshot
 } from './concurrency'
 import {
+  batchTargetBytes,
   ETH_HANDOFF_BOOST,
   handoffScore,
   PARTIAL_HANDOFF_MARGIN,
   PARTIAL_HEDGE_MS,
   SHORT_TAIL_BYTES,
   STALL_HANDOFF_MS,
-  standbyQuietMs
+  standbyQuietMs,
+  WIFI_BATCH_SCALE
 } from './pbTuning'
 import { downloadChunk, fetchRange, HttpStatusError, RemoteChangedError } from './chunkDownloader'
 import { compareVersion, type FileVersion } from './fileVersion'
@@ -248,16 +250,16 @@ function concurrencyFor(
   const picked = pickedStreams(request)
   if (picked !== undefined) return new ConcurrencyController(picked, false)
   // PB LinkShare = 8/NIC. Multi-homed bulk also caps workers at 8 (historical A peak ~7/NIC).
-  // softFreeze blocks underperform climb past warm (1000mb hit peakStreams 19 without it);
-  // saturated stop stays at 80 MiB/s (the 50 MiB/s early freeze was what softened 191→~176).
+  // softFreeze on all multiBulk; longTransfer (≥2 GiB) also freezes paid climb at warm.
   const multiBulk =
     request.totalBytes >= BULK_FILE_BYTES && (request.interfaceIds?.length ?? 0) >= 2
   const maxPer = multiBulk ? BULK_MAX_STREAMS_PER_NETWORK : MAX_STREAMS_PER_NETWORK
+  const longTransfer = multiBulk && request.totalBytes >= LONG_TRANSFER_BYTES
   return new ConcurrencyController(
     maxPer,
     true,
     (networkId) => Math.floor(LINK_SHARE_PER_NETWORK / Math.max(1, host.downloadsOn(networkId))),
-    { softFreeze: multiBulk }
+    { softFreeze: multiBulk, longTransfer }
   )
 }
 
@@ -483,8 +485,12 @@ export class HttpTransfer implements Transfer {
     // ~1 Gbps reference capacity (PB BroadbandMbps=1000) for BulkStart fractions.
     const capacity = 125 * 1024 * 1024
     for (const network of this.runtime.state.networks) {
-      // PB lean start: equal 4/NIC floor; PathMemory BulkStart(3–5) overrides when present.
-      if (bulk) this.concurrency.prefer(network.id, BULK_WARM_STREAMS)
+      // Multi-homed bulk: Eth warm+1 / Wi-Fi warm so Eth carries a bit more from the start.
+      if (bulk) {
+        const floor =
+          multi && network.kind === 'ethernet' ? BULK_WARM_STREAMS + 1 : BULK_WARM_STREAMS
+        this.concurrency.prefer(network.id, floor)
+      }
       const hint = memory.read(pathMemoryId(url, keys, network.id, totalBytes))
       if (hint) {
         const streams = multi
@@ -505,7 +511,7 @@ export class HttpTransfer implements Transfer {
     // Cap PathMemory teaching. Long transfers never learn standby-inflated peaks (→19 streams).
     const streamCap = multiBulk
       ? totalBytes >= LONG_TRANSFER_BYTES
-        ? Math.max(BULK_WARM_STREAMS, BULK_MAX_STREAMS_PER_NETWORK - 2)
+        ? BULK_WARM_STREAMS
         : BULK_MAX_STREAMS_PER_NETWORK
       : MAX_STREAMS_PER_NETWORK
     const updates = new Map<string, PathHint>()
@@ -918,6 +924,24 @@ export class HttpTransfer implements Transfer {
           ? block.bytesDownloaded
           : 0
     const standby = this.isStandbyStream(chunk.interfaceId)
+    let end = work.kind === 'split' ? work.end! : partEnd(block, inFlight, segments, startOffset)
+    // Uneven Eth/Wi-Fi batch: shrink Wi-Fi primary Ranges so Eth can steal/finish more work.
+    if (
+      work.kind === 'primary' &&
+      end !== null &&
+      this.runtime.requestPayload.totalBytes >= BULK_FILE_BYTES
+    ) {
+      const nic = this.runtime.state.networks.find((n) => n.id === chunk.interfaceId)
+      if (nic?.kind === 'wifi') {
+        const live = Math.max(1, this.liveStreams(chunk.interfaceId).length)
+        const speed = nic.speedBytesPerSec || self.lastBlockSpeed || 40 * 1024 * 1024
+        const budget = Math.floor(
+          batchTargetBytes(speed, live, { bulk: true }) * WIFI_BATCH_SCALE
+        )
+        const capped = startOffset + Math.max(1024 * 1024, budget)
+        if (capped < end) end = capped
+      }
+    }
     const attempt: Attempt = {
       kind: work.kind,
       block,
@@ -925,7 +949,7 @@ export class HttpTransfer implements Transfer {
       networkId: chunk.interfaceId,
       url: this.runtime.requestPayload.url,
       startOffset,
-      end: work.kind === 'split' ? work.end! : partEnd(block, inFlight, segments, startOffset),
+      end,
       received: 0,
       networkReceived: 0,
       lastNetworkAt: 0,
