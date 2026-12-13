@@ -504,30 +504,36 @@ test.describe('speed-aware growth (LaneControl-style)', () => {
     ).toEqual([])
   })
 
-  test('multi-homed softFreeze stops underperform climb past warm', () => {
-    const controller = new ConcurrencyController(BULK_MAX_STREAMS_PER_NETWORK, true, () => Infinity, {
+  test('softFreeze allows climb at bestLimit but freezes sustained under past it', () => {
+    const mib = 1024 * 1024
+    const climb = new ConcurrencyController(BULK_MAX_STREAMS_PER_NETWORK, true, () => Infinity, {
       softFreeze: true
     })
-    controller.prefer('a', BULK_WARM_STREAMS)
-    // Seed a strong sustained reading at warm.
-    controller.tick({
-      now: 1_000,
-      networks: [
-        network('a', BULK_WARM_STREAMS, {
-          bytesPerSec: 90 * 1024 * 1024
-        })
-      ],
+    climb.prefer('a', BULK_WARM_STREAMS, 90 * mib)
+    // At bestLimit while under: controlled climb toward the 191 sweet spot.
+    expect(
+      climb.tick({
+        now: 1_000,
+        networks: [network('a', BULK_WARM_STREAMS, { bytesPerSec: 40 * mib })],
+        spareWork: 1000
+      })
+    ).toEqual([{ kind: 'add', networkId: 'a', count: 1 }])
+
+    const freeze = new ConcurrencyController(BULK_MAX_STREAMS_PER_NETWORK, true, () => Infinity, {
+      softFreeze: true
+    })
+    freeze.prefer('a', BULK_WARM_STREAMS, 90 * mib)
+    // Past bestLimit: first under tick arms the hold (may still trial).
+    freeze.tick({
+      now: 0,
+      networks: [network('a', BULK_WARM_STREAMS + 1, { bytesPerSec: 40 * mib })],
       spareWork: 1000
     })
-    // Drop well under the sustained peak — must not panic-climb (that caused peakStreams 19).
+    // After UNDERPERFORM_HOLD_MS, under past bestLimit must not panic-climb.
     expect(
-      controller.tick({
-        now: 5_000,
-        networks: [
-          network('a', BULK_WARM_STREAMS, {
-            bytesPerSec: 40 * 1024 * 1024
-          })
-        ],
+      freeze.tick({
+        now: 2_500,
+        networks: [network('a', BULK_WARM_STREAMS + 1, { bytesPerSec: 40 * mib })],
         spareWork: 1000
       })
     ).toEqual([])

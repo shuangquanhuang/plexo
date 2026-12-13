@@ -18,9 +18,9 @@ export const STANDBY_HOT_DEFAULT_MS = 80
 /** Cross-NIC FastRetry-style hedge wait when the holder is stalled (not full hedgeAfterMs). */
 export const STALL_HANDOFF_MS = 200
 
-/** Extra Standby streams above the ceiling while primary is quiet.
- * Keep at 1 on dual-NIC WAN: hot +2 with max=8 allowed peakStreams ~19 when both NICs stall. */
-export const STANDBY_HOT_EXTRA = 1
+/** Extra Standby streams above the ceiling while primary is quiet (PB burst up to +2).
+ * ConcurrencyController only grants the hot extra near bestLimit (disciplined). */
+export const STANDBY_HOT_EXTRA = 2
 export const STANDBY_COLD_EXTRA = 1
 
 /** Unassigned bytes at/below this → short-tail coalesce of contiguous pending blocks. */
@@ -30,7 +30,13 @@ export const SHORT_TAIL_BYTES = 48 * MIB
  * Cross-NIC partial-window handoff: race a trailing shard when the holder ETA is ≥ this
  * times the requester's predicted finish (PB gap: partial / both_low dominate after sync stalls).
  */
-export const PARTIAL_HANDOFF_MARGIN = 1.15
+export const PARTIAL_HANDOFF_MARGIN = 1.1
+
+/** Boost ethernet handoffScore so Eth steals lagging Wi-Fi tails sooner. */
+export const ETH_HANDOFF_BOOST = 1.35
+
+/** Healthy cross-NIC wait before considering a lagging holder (ms). */
+export const PARTIAL_HEDGE_MS = 400
 
 /** PB TargetSeconds for Range batching, clamped. */
 export function targetSeconds(latencyMs = 15, bulkHot = false): number {

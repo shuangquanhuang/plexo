@@ -95,6 +95,16 @@ export const STANDBY_EXTRA = 1
 export const SATURATED_BYTES_PER_SEC = 80 * 1024 * 1024
 /** Stagger +1 trials across NICs so two variables aren't changed in one comparison (PB 0.95 s). */
 export const TRIAL_STAGGER_MS = 950
+/**
+ * softFreeze: only block underperform re-trials after the lane has been under past bestLimit
+ * for this long. Immediate freeze-at-warm under-climbed the 191 sweet spot (~9–11 total).
+ */
+export const UNDERPERFORM_HOLD_MS = 2_000
+/**
+ * Absolute ceiling for underperform panic trials on multi-homed bulk (per NIC).
+ * Paid trials can still go higher when not under; this stops the 19-stream death spiral.
+ */
+export const SOFT_UNDERPERFORM_CAP = BULK_WARM_STREAMS + 2
 
 /**
  * PB BulkStart: fraction of link capacity → cold-start streams.
@@ -209,12 +219,15 @@ interface LaneState {
   bestLimit: number
   /** Snapshot.now when this lane first looked saturated this streak; 0 = not saturated. */
   saturatedSince: number
+  /** Snapshot.now when underperform-past-bestLimit began; null = not in that state. */
+  underSince: number | null
 }
 
 export type ConcurrencyOptions = {
   /**
-   * Multi-homed bulk: do not recover from underperform by climbing past warm/bestLimit
-   * (that ramp produced peakStreams ~19). Paid +1 trials below SATURATED still run.
+   * Multi-homed bulk: after sustained underperform past bestLimit, stop panic re-trials
+   * (that ramp produced peakStreams ~19). Paid +1 trials and brief dips still climb toward
+   * the 191 sweet spot (~9–11 total).
    */
   softFreeze?: boolean
 }
@@ -263,9 +276,14 @@ export class ConcurrencyController {
         if (entry.limit >= this.maxPerNetwork) this.ceilings.delete(id)
       }
       const ceiling = this.limit(id)
+      const laneForStandby = this.lane(id)
+      // Disciplined HOT standby: full hot extra only near the proven best; past that, cold +1
+      // so dual-NIC stall bursts cannot inflate peakStreams toward 19.
       const standby =
         network.stalled && !diskHolds
-          ? hotStandbyExtra(network.bytesPerSec ?? 0)
+          ? streams <= laneForStandby.bestLimit + 1
+            ? hotStandbyExtra(network.bytesPerSec ?? 0)
+            : STANDBY_EXTRA
           : 0
       const allowed = ceiling + standby
       if (streams > allowed) {
@@ -373,7 +391,8 @@ export class ConcurrencyController {
           cooldown: 0,
           sustained: 0,
           bestLimit: WARM_STREAMS_PER_NETWORK,
-          saturatedSince: 0
+          saturatedSince: 0,
+          underSince: null
         })
       )
     }
@@ -420,15 +439,15 @@ export class ConcurrencyController {
     // Underperforming vs a known better limit: allow a fresh trial after cooldown.
     const under =
       lane.sustained > 0 && bytesPerSec > 0 && bytesPerSec < 0.7 * lane.sustained && streams > 1
-    // Multi-homed bulk: do not recover by climbing past warm/bestLimit. That climb is how
-    // both 1000mb and 10000mb drifted to peakStreams ~19. Paid +1 trials when not under
-    // still run below SATURATED (80) — only the panic re-trial is blocked.
-    if (
-      under &&
-      this.softFreeze &&
-      streams >= Math.max(BULK_WARM_STREAMS, lane.bestLimit)
-    ) {
-      return 0
+    if (!under) lane.underSince = null
+    // softFreeze: allow climb at/through bestLimit (191 sweet spot). Freeze only after
+    // sustained underperform *past* bestLimit, and never panic-trial above SOFT_UNDERPERFORM_CAP.
+    if (under && this.softFreeze) {
+      if (streams >= SOFT_UNDERPERFORM_CAP) return 0
+      if (streams > lane.bestLimit) {
+        if (lane.underSince === null) lane.underSince = now
+        if (now - lane.underSince >= UNDERPERFORM_HOLD_MS) return 0
+      }
     }
     if (lane.cooldown > 0 && !under) return 0
     if (streams >= allowed) return 0

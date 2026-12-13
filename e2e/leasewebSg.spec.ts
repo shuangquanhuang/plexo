@@ -87,7 +87,12 @@ test.describe('Leaseweb Singapore speed @speed', () => {
           ? Object.fromEntries(
               state.networks.map((n) => [
                 n.id,
-                { status: n.status, bytes: n.bytesDownloaded }
+                {
+                  status: n.status,
+                  kind: n.kind,
+                  bytes: n.bytesDownloaded,
+                  share: Number((n.bytesDownloaded / file.bytes).toFixed(3))
+                }
               ])
             )
           : {}

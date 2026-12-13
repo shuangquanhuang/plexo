@@ -27,8 +27,10 @@ import {
   type Snapshot
 } from './concurrency'
 import {
+  ETH_HANDOFF_BOOST,
   handoffScore,
   PARTIAL_HANDOFF_MARGIN,
+  PARTIAL_HEDGE_MS,
   SHORT_TAIL_BYTES,
   STALL_HANDOFF_MS,
   standbyQuietMs
@@ -209,7 +211,7 @@ const SCHEDULER_POLICY: SchedulerPolicy = {
   stallHedgeAfterMs: STALL_HANDOFF_MS,
   // Attack partial / both_low: earlier healthy cross-NIC rescue (Eth→Wi-Fi tails).
   partialHandoffMargin: PARTIAL_HANDOFF_MARGIN,
-  partialHedgeAfterMs: Math.max(STALL_HANDOFF_MS * 2, 600)
+  partialHedgeAfterMs: PARTIAL_HEDGE_MS
 }
 /** Bulk multi-homed idle poll (PB PollMs = 20). */
 const BULK_IDLE_POLL_MS = 20
@@ -409,6 +411,8 @@ export class HttpTransfer implements Transfer {
   private peakStreamsByNetwork = new Map<string, number>()
   /** NICs that already got an independent TCP preheat this run. */
   private preheated = new Set<string>()
+  /** Per-NIC pool of Range-warmed StreamConnections handed to new workers (real reuse). */
+  private preheatPool = new Map<string, StreamConnection[]>()
 
   constructor(
     private readonly runtime: HttpTransferTarget,
@@ -421,9 +425,8 @@ export class HttpTransfer implements Transfer {
   }
 
   /**
-   * Open one throwaway connection per enabled NIC with Range 0-0 so the OS/TCP stack is warm.
-   * Uses a dedicated StreamConnection — never the workers' shared sockets — and never awaits
-   * in the download path (blocking preheat previously stalled workers at 0 B/s).
+   * Open warm sockets per enabled NIC with Range 0-0 and keep them in a pool for workers.
+   * Fire-and-forget — never awaits on the download path; never shares workers' in-flight conns.
    */
   private kickPreheat(): void {
     if (!this.runtime.requestPayload.supportsRanges) return
@@ -433,21 +436,40 @@ export class HttpTransfer implements Transfer {
       if (this.preheated.has(network.id)) continue
       this.preheated.add(network.id)
       const nicId = network.id
-      const conn = new StreamConnection(() => this.host.networks.find(nicId), {
-        timeoutMs: Math.min(testKnobs.stallTimeoutMs, 8_000),
-        connectTimeoutMs: Math.min(testKnobs.connectTimeoutMs, 5_000),
-        proxy: () => this.host.getProxyForInterface?.(nicId)
-      })
-      void fetchRange(url, 0, 0, conn, browser)
-        .then(() => {
-          const t = this.trafficOf(nicId)
-          t.latencyMs = Math.min(t.latencyMs || 15, 20)
+      const pool: StreamConnection[] = []
+      this.preheatPool.set(nicId, pool)
+      const count = Math.max(1, BULK_WARM_STREAMS)
+      for (let i = 0; i < count; i++) {
+        const conn = new StreamConnection(() => this.host.networks.find(nicId), {
+          timeoutMs: Math.min(testKnobs.stallTimeoutMs, 8_000),
+          connectTimeoutMs: Math.min(testKnobs.connectTimeoutMs, 5_000),
+          proxy: () => this.host.getProxyForInterface?.(nicId)
         })
-        .catch(() => {
-          /* cold start is fine */
-        })
-        .finally(() => conn.close())
+        pool.push(conn)
+        void fetchRange(url, 0, 0, conn, browser)
+          .then(() => {
+            if (i === 0) {
+              const t = this.trafficOf(nicId)
+              t.latencyMs = Math.min(t.latencyMs || 15, 20)
+            }
+          })
+          .catch(() => {
+            /* socket may still be reusable after a failed tiny Range */
+          })
+      }
     }
+  }
+
+  /** Pop a preheated connection for a new worker, if any remain. */
+  private takePreheat(networkId: string): StreamConnection | undefined {
+    return this.preheatPool.get(networkId)?.pop()
+  }
+
+  private closePreheatPool(): void {
+    for (const pool of this.preheatPool.values()) {
+      for (const conn of pool) conn.close()
+    }
+    this.preheatPool.clear()
   }
 
   /** Warm-start Auto concurrency: bulk floor for large files, then PathMemory if present. */
@@ -621,6 +643,7 @@ export class HttpTransfer implements Transfer {
     this.peakSpeed.clear()
     this.peakStreamsByNetwork.clear()
     this.preheated.clear()
+    this.closePreheatPool()
   }
 
   /** Replaces accepted versions with the download's current requestPayload after a forced link refresh. */
@@ -698,7 +721,7 @@ export class HttpTransfer implements Transfer {
     return live > this.concurrency.limit(networkId)
   }
 
-  /** PB FastRetry scores: R / (1 + active downloading streams). */
+  /** PB FastRetry scores: R / (1 + active downloading streams). Eth boosted to steal Wi-Fi tails. */
   private handoffScores(): Map<string, number> {
     const scores = new Map<string, number>()
     for (const network of this.runtime.state.networks) {
@@ -707,7 +730,9 @@ export class HttpTransfer implements Transfer {
       for (const chunk of this.liveStreams(network.id)) {
         if (this.chunkRuntimes.get(chunk.id)?.attempt) active++
       }
-      scores.set(network.id, handoffScore(network.speedBytesPerSec || 0, active))
+      let score = handoffScore(network.speedBytesPerSec || 0, active)
+      if (network.kind === 'ethernet') score *= ETH_HANDOFF_BOOST
+      scores.set(network.id, score)
     }
     return scores
   }
@@ -1624,15 +1649,18 @@ export class HttpTransfer implements Transfer {
 
   private async runWorker(chunk: HttpStreamState): Promise<void> {
     const controller = new AbortController()
+    const connection =
+      this.takePreheat(chunk.interfaceId) ??
+      new StreamConnection(() => this.host.networks.find(chunk.interfaceId), {
+        timeoutMs: testKnobs.stallTimeoutMs,
+        connectTimeoutMs: testKnobs.connectTimeoutMs,
+        proxy: () => this.host.getProxyForInterface?.(chunk.interfaceId)
+      })
     const self: ChunkRuntime = {
       controller,
       wait: AbortSignal.any([controller.signal, this.runtime.stop.signal]),
       nudge: new AbortController(),
-      connection: new StreamConnection(() => this.host.networks.find(chunk.interfaceId), {
-        timeoutMs: testKnobs.stallTimeoutMs,
-        connectTimeoutMs: testKnobs.connectTimeoutMs,
-        proxy: () => this.host.getProxyForInterface?.(chunk.interfaceId)
-      }),
+      connection,
       attempt: null,
       warmSince: Date.now(),
       slowSince: null,
