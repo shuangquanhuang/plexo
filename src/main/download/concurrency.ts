@@ -62,10 +62,19 @@ export const DISK_STALLED_MS = 500
 /** Below this, growth still doubles once every stream is answering (warm fill). Past it, a
  * bytesPerSec reading turns growth into trial-and-keep. Matches START_STREAMS_PER_NETWORK. */
 export const WARM_STREAMS_PER_NETWORK = 8
-/** Large multi-homed transfers open this many streams immediately. Near the Leaseweb SG sweet
- * spot (~8–10/NIC). 16+ self-congested; keep at START so WAN mean is not tanked by ramp or pileup. */
-export const BULK_WARM_STREAMS = 10
-/** Files at least this large use BULK_WARM_STREAMS as the default preferred floor. */
+/**
+ * Personal Bond historical A (200.88 single / 192.57×3): multi-NIC bulk cold-starts at 3–5 and
+ * peaks ~14–15 total. Plexo eth-heavy 16+8 regressed to ~106 MB/s — lean equal floor matches
+ * PB BulkStart's multi-NIC max of 4.
+ */
+export const BULK_WARM_STREAMS = 4
+/** Cap on cold-start streams (PB BulkStart tops out at 5). */
+export const BULK_START_CAP = 5
+/** Personal Bond LinkShare: 8 request permits per NIC process-wide. */
+export const LINK_SHARE_PER_NETWORK = 8
+/** High-speed multi-homed large files: per-NIC worker ceiling (PB maxStreams when bulk). */
+export const BULK_MAX_STREAMS_PER_NETWORK = 8
+/** Files at least this large use the bulk warm floors / LinkShare cap above. */
 export const BULK_FILE_BYTES = 256 * 1024 * 1024
 /** Keep a trial stream only if useful speed rose by at least this fraction (LaneControl). */
 export const TRIAL_GAIN = 0.05
@@ -75,6 +84,29 @@ export const TRIAL_COOLDOWN_TICKS = 4
 export const STANDBY_EXTRA = 1
 /** Past warm, skip +1 trials once this NIC is already moving this fast — more streams then hurt. */
 export const SATURATED_BYTES_PER_SEC = 80 * 1024 * 1024
+/** Stagger +1 trials across NICs so two variables aren't changed in one comparison (PB 0.95 s). */
+export const TRIAL_STAGGER_MS = 950
+
+/**
+ * PB BulkStart: fraction of link capacity → cold-start streams.
+ * ≥80% → 3, ≥68% → 4, else 5; never above hint.streams+1 or max.
+ */
+export function bulkStartStreams(
+  hintStreams: number,
+  hintRate: number,
+  capacityBytesPerSec: number,
+  maxStreams = BULK_MAX_STREAMS_PER_NETWORK
+): number {
+  if (capacityBytesPerSec <= 0 || hintRate <= 0) {
+    return Math.min(
+      maxStreams,
+      Math.max(1, Math.min(BULK_WARM_STREAMS, hintStreams || BULK_WARM_STREAMS))
+    )
+  }
+  const fraction = hintRate / capacityBytesPerSec
+  const start = fraction >= 0.8 ? 3 : fraction >= 0.68 ? 4 : 5
+  return Math.min(maxStreams, Math.min(start, (hintStreams || start) + 1))
+}
 
 export interface NetworkSnapshot {
   id: string
@@ -176,6 +208,8 @@ export class ConcurrencyController {
    * when what the disk does counts toward moving it: when it last moved, or last ran below it. */
   private disk = { cap: null as number | null, from: 0 }
   private readonly lanes = new Map<string, LaneState>()
+  /** Earliest snapshot.now (ms) another NIC may open a +1 trial (PB nextTrial stagger). */
+  private nextTrialAt = 0
 
   constructor(
     /** The most streams a network may run. */
@@ -248,7 +282,7 @@ export class ConcurrencyController {
 
       const adaptive = this.grows && network.bytesPerSec !== undefined
       const count = adaptive
-        ? this.adaptiveAdd(lane, network, allowed, spare)
+        ? this.adaptiveAdd(lane, network, allowed, spare, now)
         : Math.min(this.grows ? streams : Infinity, allowed - streams, spare)
       if (count < 1) continue
       spare -= count
@@ -269,21 +303,19 @@ export class ConcurrencyController {
     )
   }
 
-  /** Seed a network's starting preference from PathMemory (or a bulk warm floor). */
+  /** Seed a network's starting preference from PathMemory (or a bulk warm floor).
+   * Sets bestLimit (does not only raise) so bulk lean floors of 3–4 can replace the default 8. */
   prefer(networkId: string, streams: number, sustained = 0): void {
     const lane = this.lane(networkId)
-    lane.bestLimit = Math.max(lane.bestLimit, 1, Math.min(this.maxPerNetwork, Math.floor(streams)))
+    lane.bestLimit = Math.max(1, Math.min(this.maxPerNetwork, Math.floor(streams)))
     lane.sustained = Math.max(lane.sustained, sustained)
   }
 
   /** How many streams a joining network should open immediately (warm / PathMemory floor).
-   * Capped at BULK_WARM so a noisy prior peakStreams sample cannot cold-start into congestion. */
+   * Uses prefer()'d bestLimit directly — flooring back to WARM_STREAMS would undo PB lean starts. */
   startCount(networkId: string): number {
-    const preferred = Math.min(this.lane(networkId).bestLimit, BULK_WARM_STREAMS)
-    return Math.min(
-      this.limit(networkId),
-      Math.max(WARM_STREAMS_PER_NETWORK, preferred)
-    )
+    const preferred = Math.min(this.lane(networkId).bestLimit, BULK_START_CAP)
+    return Math.min(this.limit(networkId), Math.max(1, preferred))
   }
 
   /** Moves the disk's cap (see the rules above). */
@@ -326,19 +358,20 @@ export class ConcurrencyController {
     if (lane) lane.trialFrom = null
   }
 
-  /** Warm fill doubles; past warm, one trial stream that must pay for itself. */
+  /** Warm fill doubles toward prefer()'d floor; past warm, one trial that must pay for itself. */
   private adaptiveAdd(
     lane: LaneState,
     network: NetworkSnapshot,
     allowed: number,
-    spare: number
+    spare: number,
+    now: number
   ): number {
     const { streams, bytesPerSec = 0 } = network
     const room = Math.min(allowed - streams, spare)
     if (room < 1) return 0
 
-    // Warm fill (and PathMemory's preferred floor) still doubles; past that, trials.
-    const warmTarget = Math.max(WARM_STREAMS_PER_NETWORK, lane.bestLimit)
+    // Warm fill toward PathMemory / bulk floor — not forced up to WARM_STREAMS.
+    const warmTarget = Math.max(1, lane.bestLimit)
     if (streams < warmTarget) {
       if (bytesPerSec > lane.sustained) {
         lane.sustained = bytesPerSec
@@ -361,9 +394,12 @@ export class ConcurrencyController {
       lane.sustained > 0 && bytesPerSec > 0 && bytesPerSec < 0.7 * lane.sustained && streams > 1
     if (lane.cooldown > 0 && !under) return 0
     if (streams >= allowed) return 0
+    // Stagger trials across NICs (PB nextTrial += 0.95s). Underperforming recovery may still fire.
+    if (!under && now < this.nextTrialAt) return 0
 
     lane.trialFrom = streams
     lane.reference = bytesPerSec
+    this.nextTrialAt = now + TRIAL_STAGGER_MS
     return 1
   }
 }

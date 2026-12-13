@@ -13,6 +13,12 @@ const MIB = 1024 * 1024
  * download up. Splits share out only what free streams can take over at the very end. */
 export const DEFAULT_MAX_BLOCK_BYTES = 8 * MIB
 
+/** Large WAN transfers: PB batches up to 16–32 MiB per Range; 8 MiB leaves more round-trips. */
+export const BULK_MAX_BLOCK_BYTES = 16 * MIB
+
+/** Files at least this large use BULK_MAX_BLOCK_BYTES when the caller does not override. */
+export const BULK_PLAN_FILE_BYTES = 256 * MIB
+
 /** No block is planned smaller than this: each block is its own request, and below about a
  * megabyte the round trips cost more than splitting the file saves. */
 export const MIN_BLOCK_BYTES = MIB
@@ -77,7 +83,9 @@ export function planDownload(request: PlanRequest): DownloadPlan {
     return { blockSizeBytes: Math.max(totalBytes, 0), blockCount: 1 }
   }
 
-  const maxBlockBytes = request.maxBlockBytes ?? DEFAULT_MAX_BLOCK_BYTES
+  const defaultMax =
+    totalBytes >= BULK_PLAN_FILE_BYTES ? BULK_MAX_BLOCK_BYTES : DEFAULT_MAX_BLOCK_BYTES
+  const maxBlockBytes = request.maxBlockBytes ?? defaultMax
   const targetBlocks = networkCount * MAX_STREAMS_PER_NETWORK * BLOCKS_PER_STREAM
   const blockSizeBytes = clamp(
     Math.ceil(totalBytes / targetBlocks),

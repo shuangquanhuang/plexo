@@ -19,7 +19,8 @@ const FILES = [
 test.describe('Leaseweb Singapore speed @speed', () => {
   test.use({
     appEnv: {
-      PLEXO_E2E_BLOCK_BYTES: String(8 * MIB),
+      // Match PB large-file Range batch scale (16 MiB); 64 KiB default was ~10 MB/s.
+      PLEXO_E2E_BLOCK_BYTES: String(16 * MIB),
       PLEXO_E2E_STREAMS: '',
       PLEXO_E2E_HEDGE_MS: '2000'
     }
@@ -120,9 +121,8 @@ test.describe('Leaseweb Singapore speed @speed', () => {
     const gb = results.find((r) => r.file === '1000mb.bin')
     expect(gb, '1000mb.bin result').toBeTruthy()
     expect(gb!.status).toBe('completed')
-    // Soft floor: dual-NIC must beat a single fast curl (~100). Hard 200 mean is asserted in
-    // docs against the measured per-NIC curl sum ceiling when the uplink allows it.
-    expect(Number(gb!.meanMBps), '1000mb.bin transfer mean MB/s').toBeGreaterThan(100)
+    // Goal: transfer mean > 200 MB/s on Leaseweb SG. Do not soften this assertion.
+    expect(Number(gb!.meanMBps), '1000mb.bin transfer mean MB/s').toBeGreaterThan(200)
     // eslint-disable-next-line no-console
     console.log(
       `[leaseweb-sg] 1000mb mean=${gb!.meanMBps} peak=${gb!.peakObservedMBps} hit200=${gb!.hit200Mean}`

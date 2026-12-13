@@ -14,11 +14,14 @@ import { testKnobs, testStreamsPerNetwork } from '../testKnobs'
 import { advanceBlock, retractBlock } from './blockProgress'
 import {
   BULK_FILE_BYTES,
+  BULK_MAX_STREAMS_PER_NETWORK,
   BULK_WARM_STREAMS,
+  bulkStartStreams,
   ConcurrencyController,
   DISK_PATIENCE_MS,
   DISK_RECOVER_MS,
   DiskWatch,
+  LINK_SHARE_PER_NETWORK,
   type Action,
   type Snapshot
 } from './concurrency'
@@ -212,11 +215,14 @@ function concurrencyFor(
 ): ConcurrencyController | null {
   if (!splittable(request) || testStreamsPerNetwork() !== null) return null
   const picked = pickedStreams(request)
-  return picked === undefined
-    ? new ConcurrencyController(MAX_STREAMS_PER_NETWORK, true, (networkId) =>
-        Math.floor(MAX_STREAMS_PER_NETWORK / Math.max(1, host.downloadsOn(networkId)))
-      )
-    : new ConcurrencyController(picked, false)
+  if (picked !== undefined) return new ConcurrencyController(picked, false)
+  // PB LinkShare = 8/NIC. Multi-homed bulk also caps workers at 8 (historical A peak ~7/NIC).
+  const multiBulk =
+    request.totalBytes >= BULK_FILE_BYTES && (request.interfaceIds?.length ?? 0) >= 2
+  const maxPer = multiBulk ? BULK_MAX_STREAMS_PER_NETWORK : MAX_STREAMS_PER_NETWORK
+  return new ConcurrencyController(maxPer, true, (networkId) =>
+    Math.floor(LINK_SHARE_PER_NETWORK / Math.max(1, host.downloadsOn(networkId)))
+  )
 }
 
 function pathsFile(): string {
@@ -383,13 +389,20 @@ export class HttpTransfer implements Transfer {
     const { url, totalBytes } = this.runtime.requestPayload
     const keys = this.runtime.state.networks.map((network) => network.id)
     const bulk = totalBytes >= BULK_FILE_BYTES
+    const multi = this.runtime.state.networks.filter((n) => n.enabled).length >= 2
     const memory = pathMemory(pathsFile())
+    // ~1 Gbps reference capacity (PB BroadbandMbps=1000) for BulkStart fractions.
+    const capacity = 125 * 1024 * 1024
     for (const network of this.runtime.state.networks) {
-      // Multi-NIC bulk transfers need a high floor immediately: +1/tick trials never saturate
-      // before a ~1 GB WAN download ends, so mean stays well below peak.
+      // PB lean start: equal 4/NIC floor; PathMemory BulkStart(3–5) overrides when present.
       if (bulk) this.concurrency.prefer(network.id, BULK_WARM_STREAMS)
       const hint = memory.read(pathMemoryId(url, keys, network.id, totalBytes))
-      if (hint) this.concurrency.prefer(network.id, hint.streams, hint.sustained)
+      if (hint) {
+        const streams = multi
+          ? bulkStartStreams(hint.streams, hint.sustained || hint.rate, capacity)
+          : hint.streams
+        this.concurrency.prefer(network.id, streams, hint.sustained)
+      }
     }
   }
 

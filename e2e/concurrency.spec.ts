@@ -6,7 +6,9 @@ import {
   DISK_STALLED_MS,
   DiskWatch,
   RECOVER_MS,
+  BULK_START_CAP,
   BULK_WARM_STREAMS,
+  bulkStartStreams,
   TRIAL_GAIN,
   WARM_STREAMS_PER_NETWORK,
   type Action,
@@ -466,13 +468,27 @@ test.describe('speed-aware growth (LaneControl-style)', () => {
     const controller = new ConcurrencyController(MAX)
     controller.prefer('a', BULK_WARM_STREAMS)
     expect(controller.startCount('a')).toBe(BULK_WARM_STREAMS)
+    // From 2 streams, warm-fill doubles toward lean bulk floor (4).
     expect(
       controller.tick({
         now: 0,
-        networks: [network('a', 8, { bytesPerSec: 40 * 1024 * 1024 })],
+        networks: [network('a', 2, { bytesPerSec: 40 * 1024 * 1024 })],
         spareWork: 1000
       })
-    ).toEqual([{ kind: 'add', networkId: 'a', count: BULK_WARM_STREAMS - 8 }])
+    ).toEqual([{ kind: 'add', networkId: 'a', count: 2 }])
+  })
+
+  test('BulkStart mirrors Personal Bond capacity fractions', () => {
+    const cap = 125 * 1024 * 1024
+    expect(bulkStartStreams(4, 0.9 * cap, cap)).toBe(3)
+    expect(bulkStartStreams(4, 0.7 * cap, cap)).toBe(4)
+    expect(bulkStartStreams(4, 0.5 * cap, cap)).toBe(5)
+  })
+
+  test('prefer can warm-start up to BULK_START_CAP', () => {
+    const controller = new ConcurrencyController(MAX)
+    controller.prefer('eth', BULK_START_CAP)
+    expect(controller.startCount('eth')).toBe(BULK_START_CAP)
   })
 
   test('saturated NIC skips further trials', () => {
