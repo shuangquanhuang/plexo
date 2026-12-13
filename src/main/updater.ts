@@ -150,6 +150,9 @@ export function startUpdater(window: () => BrowserWindow | null, autoUpdate: boo
   // never reach it. Off, every build follows Latest, whatever its version. A release marked
   // pre-release on GitHub is never Latest, so it reaches nobody.
   autoUpdater.allowPrerelease = false
+  // Default logger is console. Writing to a closed stdout (packaged GUI, redirected parent)
+  // throws EPIPE synchronously inside isUpdaterActive — an uncaught main-process dialog.
+  autoUpdater.logger = null
 
   autoUpdater.on('checking-for-update', () => set({ status: 'checking' }))
   autoUpdater.on('update-not-available', () => {

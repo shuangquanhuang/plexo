@@ -31,6 +31,15 @@ import { observeExit, reportFailure, setReporting } from './reporting'
 // this from electron-builder's productName, but setting it here keeps dev and packaged in sync.
 app.setName('Plexo')
 
+// A closed stdout/stderr (common for a Windows GUI launch) must not turn console writes into
+// uncaught EPIPE crashes — electron-updater and other libs still log during startup.
+for (const stream of [process.stdout, process.stderr]) {
+  stream?.on?.('error', (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') return
+    throw error
+  })
+}
+
 // Each e2e test runs against its own throwaway userData folder (downloads, manifests, settings).
 if (testKnobs.userDataDir) app.setPath('userData', testKnobs.userDataDir)
 
