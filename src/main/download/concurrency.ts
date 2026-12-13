@@ -62,9 +62,9 @@ export const DISK_STALLED_MS = 500
 /** Below this, growth still doubles once every stream is answering (warm fill). Past it, a
  * bytesPerSec reading turns growth into trial-and-keep. Matches START_STREAMS_PER_NETWORK. */
 export const WARM_STREAMS_PER_NETWORK = 8
-/** Large multi-homed transfers warm-double up to this before +1 trials — otherwise a 1 GB WAN
- * download finishes before +1/tick ramp ever saturates both NICs (mean << peak). */
-export const BULK_WARM_STREAMS = 16
+/** Large multi-homed transfers open this many streams immediately. Near the Leaseweb SG sweet
+ * spot (~8–10/NIC). 16+ self-congested; keep at START so WAN mean is not tanked by ramp or pileup. */
+export const BULK_WARM_STREAMS = 10
 /** Files at least this large use BULK_WARM_STREAMS as the default preferred floor. */
 export const BULK_FILE_BYTES = 256 * 1024 * 1024
 /** Keep a trial stream only if useful speed rose by at least this fraction (LaneControl). */
@@ -73,6 +73,8 @@ export const TRIAL_GAIN = 0.05
 export const TRIAL_COOLDOWN_TICKS = 4
 /** One temporary stream above the ceiling while the network reports stalled. */
 export const STANDBY_EXTRA = 1
+/** Past warm, skip +1 trials once this NIC is already moving this fast — more streams then hurt. */
+export const SATURATED_BYTES_PER_SEC = 80 * 1024 * 1024
 
 export interface NetworkSnapshot {
   id: string
@@ -274,9 +276,14 @@ export class ConcurrencyController {
     lane.sustained = Math.max(lane.sustained, sustained)
   }
 
-  /** How many streams a joining network should open immediately (warm / PathMemory floor). */
+  /** How many streams a joining network should open immediately (warm / PathMemory floor).
+   * Capped at BULK_WARM so a noisy prior peakStreams sample cannot cold-start into congestion. */
   startCount(networkId: string): number {
-    return Math.min(this.limit(networkId), Math.max(WARM_STREAMS_PER_NETWORK, this.lane(networkId).bestLimit))
+    const preferred = Math.min(this.lane(networkId).bestLimit, BULK_WARM_STREAMS)
+    return Math.min(
+      this.limit(networkId),
+      Math.max(WARM_STREAMS_PER_NETWORK, preferred)
+    )
   }
 
   /** Moves the disk's cap (see the rules above). */
@@ -338,6 +345,15 @@ export class ConcurrencyController {
         lane.bestLimit = Math.max(lane.bestLimit, streams)
       }
       return Math.min(streams, room, warmTarget - streams)
+    }
+
+    // Already near line rate: further streams usually lower mean (Leaseweb SG regression at 16+).
+    if (bytesPerSec >= SATURATED_BYTES_PER_SEC) {
+      if (bytesPerSec > lane.sustained) {
+        lane.sustained = bytesPerSec
+        lane.bestLimit = streams
+      }
+      return 0
     }
 
     // Underperforming vs a known better limit: allow a fresh trial after cooldown.

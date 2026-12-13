@@ -462,36 +462,26 @@ test.describe('speed-aware growth (LaneControl-style)', () => {
     ).toEqual([{ kind: 'add', networkId: 'a', count: 4 }])
   })
 
-  test('bulk prefer doubles from 8 to BULK_WARM in one warm step', () => {
+  test('bulk prefer startCount matches BULK_WARM and fills the gap in one warm step', () => {
     const controller = new ConcurrencyController(MAX)
     controller.prefer('a', BULK_WARM_STREAMS)
     expect(controller.startCount('a')).toBe(BULK_WARM_STREAMS)
     expect(
       controller.tick({
         now: 0,
-        networks: [network('a', 8, { bytesPerSec: 80 * 1024 * 1024 })],
+        networks: [network('a', 8, { bytesPerSec: 40 * 1024 * 1024 })],
         spareWork: 1000
       })
-    ).toEqual([{ kind: 'add', networkId: 'a', count: 8 }])
+    ).toEqual([{ kind: 'add', networkId: 'a', count: BULK_WARM_STREAMS - 8 }])
   })
 
-  test('a kept trial falls through so warm fill can continue', () => {
+  test('saturated NIC skips further trials', () => {
     const controller = new ConcurrencyController(MAX)
-    controller.prefer('a', 16)
-    const base = 40 * 1024 * 1024
-    // Open a trial at 16 (past warm).
+    controller.prefer('a', BULK_WARM_STREAMS)
     expect(
       controller.tick({
         now: 0,
-        networks: [network('a', 16, { bytesPerSec: base })],
-        spareWork: 1000
-      })
-    ).toEqual([{ kind: 'add', networkId: 'a', count: 1 }])
-    // Keep it: no retire, and warm target already met so no further add this tick.
-    expect(
-      controller.tick({
-        now: 1,
-        networks: [network('a', 17, { bytesPerSec: base * (1 + TRIAL_GAIN + 0.01) })],
+        networks: [network('a', BULK_WARM_STREAMS, { bytesPerSec: 90 * 1024 * 1024 })],
         spareWork: 1000
       })
     ).toEqual([])
