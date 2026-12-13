@@ -4,10 +4,12 @@
 //
 // - A network starts with START_STREAMS_PER_NETWORK (see reconcile in downloadManager.ts), or
 //   with the count the user picked, which it then keeps rather than grows.
-// - Once every one of its streams has received data, it grows. Below WARM_STREAMS_PER_NETWORK it
-//   still doubles (cheap fill while the link is empty). Past that, when bytesPerSec is present, it
-//   adds one trial stream and keeps the increase only if speed rose by at least TRIAL_GAIN;
-//   otherwise it retires the trial and cools down. Without a speed reading it doubles as before.
+// - Once every one of its streams has received data, it grows. Below the warm target (WARM, or
+//   BULK_WARM / PathMemory's preferred floor) it still doubles — mean throughput on short WAN
+//   transfers is dominated by how fast we fill the pipe, not by fine trial steps. Past that, when
+//   bytesPerSec is present, it adds one trial stream and keeps the increase only if speed rose by
+//   at least TRIAL_GAIN; otherwise it retires the trial and cools down. A kept trial does not burn
+//   the rest of the tick: further warm fill can still run. Without a speed reading it doubles.
 // - A server that refuses some of a network's streams (503, 429, 403, or leaves them unanswered
 //   for SILENT_AFTER_MS, see downloadManager.ts) while it is sending data down others is saying
 //   it wants fewer connections from this address: the refused streams close, and the network
@@ -60,6 +62,11 @@ export const DISK_STALLED_MS = 500
 /** Below this, growth still doubles once every stream is answering (warm fill). Past it, a
  * bytesPerSec reading turns growth into trial-and-keep. Matches START_STREAMS_PER_NETWORK. */
 export const WARM_STREAMS_PER_NETWORK = 8
+/** Large multi-homed transfers warm-double up to this before +1 trials — otherwise a 1 GB WAN
+ * download finishes before +1/tick ramp ever saturates both NICs (mean << peak). */
+export const BULK_WARM_STREAMS = 16
+/** Files at least this large use BULK_WARM_STREAMS as the default preferred floor. */
+export const BULK_FILE_BYTES = 256 * 1024 * 1024
 /** Keep a trial stream only if useful speed rose by at least this fraction (LaneControl). */
 export const TRIAL_GAIN = 0.05
 /** Ticks to wait after a reverted trial before probing again. */
@@ -212,23 +219,27 @@ export class ConcurrencyController {
       const lane = this.lane(id)
       if (lane.cooldown > 0) lane.cooldown--
 
-      // Finish an open trial before any further growth.
+      // Finish an open trial before any further growth. A revert stops this network for the tick;
+      // a keep falls through so warm fill can still double toward the bulk target.
       if (lane.trialFrom !== null) {
+        const from = lane.trialFrom
         const keep =
           network.bytesPerSec !== undefined &&
           network.bytesPerSec >= lane.reference * (1 + TRIAL_GAIN)
-        if (!keep && streams > lane.trialFrom) {
-          actions.push({ kind: 'retire', networkId: id, count: streams - lane.trialFrom })
+        lane.trialFrom = null
+        if (!keep && streams > from) {
+          actions.push({ kind: 'retire', networkId: id, count: streams - from })
           lane.cooldown = TRIAL_COOLDOWN_TICKS
-        } else if (keep && network.bytesPerSec !== undefined) {
+          continue
+        }
+        if (keep && network.bytesPerSec !== undefined) {
           if (network.bytesPerSec > lane.sustained) {
             lane.sustained = network.bytesPerSec
-            lane.bestLimit = streams
+            lane.bestLimit = Math.max(lane.bestLimit, streams)
           }
+          // One tick before the next +1 trial; warm doubling below the bulk target still runs.
           lane.cooldown = 1
         }
-        lane.trialFrom = null
-        continue
       }
 
       if (streams >= allowed || spare < 1) continue
@@ -256,11 +267,16 @@ export class ConcurrencyController {
     )
   }
 
-  /** Seed a network's starting preference from PathMemory (or a prior run). */
+  /** Seed a network's starting preference from PathMemory (or a bulk warm floor). */
   prefer(networkId: string, streams: number, sustained = 0): void {
     const lane = this.lane(networkId)
-    lane.bestLimit = Math.max(1, Math.min(this.maxPerNetwork, Math.floor(streams)))
-    lane.sustained = Math.max(0, sustained)
+    lane.bestLimit = Math.max(lane.bestLimit, 1, Math.min(this.maxPerNetwork, Math.floor(streams)))
+    lane.sustained = Math.max(lane.sustained, sustained)
+  }
+
+  /** How many streams a joining network should open immediately (warm / PathMemory floor). */
+  startCount(networkId: string): number {
+    return Math.min(this.limit(networkId), Math.max(WARM_STREAMS_PER_NETWORK, this.lane(networkId).bestLimit))
   }
 
   /** Moves the disk's cap (see the rules above). */

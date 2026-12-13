@@ -13,6 +13,8 @@ import type {
 import { testKnobs, testStreamsPerNetwork } from '../testKnobs'
 import { advanceBlock, retractBlock } from './blockProgress'
 import {
+  BULK_FILE_BYTES,
+  BULK_WARM_STREAMS,
   ConcurrencyController,
   DISK_PATIENCE_MS,
   DISK_RECOVER_MS,
@@ -375,13 +377,17 @@ export class HttpTransfer implements Transfer {
     this.applyPathHints()
   }
 
-  /** Warm-start Auto concurrency from prior source×NIC runs (PathMemory). */
+  /** Warm-start Auto concurrency: bulk floor for large files, then PathMemory if present. */
   private applyPathHints(): void {
     if (!this.concurrency) return
     const { url, totalBytes } = this.runtime.requestPayload
     const keys = this.runtime.state.networks.map((network) => network.id)
+    const bulk = totalBytes >= BULK_FILE_BYTES
     const memory = pathMemory(pathsFile())
     for (const network of this.runtime.state.networks) {
+      // Multi-NIC bulk transfers need a high floor immediately: +1/tick trials never saturate
+      // before a ~1 GB WAN download ends, so mean stays well below peak.
+      if (bulk) this.concurrency.prefer(network.id, BULK_WARM_STREAMS)
       const hint = memory.read(pathMemoryId(url, keys, network.id, totalBytes))
       if (hint) this.concurrency.prefer(network.id, hint.streams, hint.sustained)
     }
@@ -432,18 +438,21 @@ export class HttpTransfer implements Transfer {
         network.status === 'on' &&
         (this.reconciled.get(network.id) !== 'on' || this.liveStreams(network.id).length === 0)
     )
-    const starting = canSplit
-      ? startingStreams(
-          this.runtime.blocks.filter((block) => block.status === 'pending').length,
-          joining.length,
-          testStreamsPerNetwork() ?? pickedStreams(this.runtime.requestPayload)
-        )
-      : 1
+    // Networks may be empty at construct; re-seed bulk / PathMemory as NICs come on.
+    if (joining.length > 0) this.applyPathHints()
 
+    const waiting = this.runtime.blocks.filter((block) => block.status === 'pending').length
+    const pinned = testStreamsPerNetwork() ?? pickedStreams(this.runtime.requestPayload)
     const now = Date.now()
     const toStart: HttpStreamState[] = []
     for (const network of state.networks) {
       const live = this.liveStreams(network.id)
+      const requested =
+        pinned ??
+        (this.concurrency ? this.concurrency.startCount(network.id) : undefined)
+      const starting = canSplit
+        ? startingStreams(waiting, Math.max(1, joining.length), requested)
+        : 1
       const target = !running.includes(network)
         ? 0
         : network.status === 'unreachable'
