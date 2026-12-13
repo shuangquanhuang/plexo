@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test'
 import {
   describeError,
   formatBytes,
+  formatDuration,
   formatEta,
   formatPercent,
   formatSpeed,
@@ -41,6 +42,12 @@ test.describe('formatting @smoke', () => {
     expect(formatEta(59.01)).toBe('1m 0s')
     expect(formatEta(59.5)).toBe('1m 0s')
     expect(formatEta(61)).toBe('1m 1s')
+  })
+
+  test('elapsed time is m:ss, then h:mm:ss', () => {
+    expect(formatDuration(0)).toBe('0:00')
+    expect(formatDuration(65)).toBe('1:05')
+    expect(formatDuration(3600 + 2 * 60 + 3)).toBe('1:02:03')
   })
 
   test('a name with TLS or SSL in it isn’t read as a certificate problem', () => {

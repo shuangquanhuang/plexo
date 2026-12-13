@@ -28,13 +28,16 @@ import { useNetworkVisuals, type ResolveNetworkVisual } from '../hooks/useNetwor
 import { useAppStore, type DownloadFilter } from '../store/useAppStore'
 import {
   describeError,
+  dirnameOf,
   fileExtensionBadge,
   formatBytes,
+  formatDuration,
   formatEta,
   formatPercent,
   formatWhen,
   isFolder,
   sourceOf,
+  toDisplayPath,
   wantedBytes
 } from '../utils/format'
 import { useFormatSpeed } from '../hooks/useFormatSpeed'
@@ -111,14 +114,24 @@ export function DownloadsScreen(): React.JSX.Element {
   const isSearching = tokens.length > 0
   const [now, setNow] = useState(() => Date.now())
 
-  useEffect(() => {
-    const interval = setInterval(() => setNow(Date.now()), 30_000)
-    return () => clearInterval(interval)
-  }, [])
-
   const downloads = Object.values(downloadsById)
     .filter((download) => download.status !== 'cancelled')
     .sort((a, b) => a.startedAt - b.startedAt)
+
+  // Live elapsed while anything is in progress; otherwise just refresh "X min ago".
+  const tickMs = downloads.some(
+    (download) =>
+      download.status === 'downloading' ||
+      download.status === 'paused' ||
+      download.status === 'queued'
+  )
+    ? 1_000
+    : 30_000
+
+  useEffect(() => {
+    const interval = setInterval(() => setNow(Date.now()), tickMs)
+    return () => clearInterval(interval)
+  }, [tickMs])
   const allGroups = groupsOf(downloads, history)
   const allItems = allGroups.flatMap((group) => group.items)
   const counts: Record<DownloadFilter, number> = {
@@ -526,6 +539,18 @@ const ListedDownload = memo(function ListedDownload({
   )
 })
 
+/** Active transfer time, excluding pauses — same basis as the detail screens. */
+function elapsedSecondsOf(item: Item, now: number): number {
+  const pausedNow =
+    !isFinished(item) && item.status === 'paused' && item.pausedAt
+      ? Math.max(0, now - item.pausedAt)
+      : 0
+  const totalPausedMs = (item.totalPausedMs ?? 0) + pausedNow
+  const end =
+    isFinished(item) || item.status === 'completed' ? (item.completedAt ?? item.startedAt) : now
+  return Math.max(0, (end - item.startedAt - totalPausedMs) / 1000)
+}
+
 const DownloadRow = memo(function DownloadRow({
   item,
   now,
@@ -546,23 +571,37 @@ const DownloadRow = memo(function DownloadRow({
   onPerform: (id: ActionId, targets: Item[]) => Promise<boolean>
 }): React.JSX.Element {
   const formatSpeed = useFormatSpeed()
+  const homeDir = useAppStore((store) => store.homeDir)
   const schedule = useAppStore((store) => store.downloadSchedule)
   const [working, setWorking] = useState(false)
   const finished = isFinished(item) || item.status === 'completed'
   const badge = isFolder(item) ? 'DIR' : fileExtensionBadge(item.fileName)
   const wanted = wantedBytes(item)
   const percent = formatPercent(item.bytesDownloaded, wanted)
+  const elapsedSeconds = elapsedSecondsOf(item, now)
+  const elapsed =
+    elapsedSeconds >= 1 || finished || item.status === 'paused'
+      ? formatDuration(elapsedSeconds)
+      : null
+  const missing = isFinished(item) && item.missing
+  const savePath = missing
+    ? null
+    : toDisplayPath(dirnameOf(item.destinationPath), homeDir) || dirnameOf(item.destinationPath)
 
   let detail: string
   let tone = 'text-muted-foreground'
-  if (isFinished(item) || item.status === 'completed') {
+  if (finished) {
+    const finalSize = wanted || item.bytesDownloaded
+    const avgSpeed =
+      elapsedSeconds > 0 && finalSize > 0 ? formatSpeed(finalSize / elapsedSeconds) : null
     detail = [
-      formatBytes(wanted || item.bytesDownloaded),
+      formatBytes(finalSize),
       // A torrent's badge already says where it came from.
       item.kind === 'http' && sourceOf(item.url),
-      isFinished(item) && item.missing
-        ? 'moved or deleted'
-        : formatWhen(item.completedAt ?? now, now)
+      elapsed,
+      avgSpeed && `${avgSpeed} avg`,
+      missing ? 'moved or deleted' : formatWhen(item.completedAt ?? now, now),
+      !missing && savePath
     ]
       .filter(Boolean)
       .join(' · ')
@@ -577,19 +616,38 @@ const DownloadRow = memo(function DownloadRow({
         detail = [
           wanted > 0 && `${percent}%`,
           sizes,
-          download.timeLeftSeconds !== undefined && formatEta(download.timeLeftSeconds)
+          elapsed,
+          download.timeLeftSeconds !== undefined && `${formatEta(download.timeLeftSeconds)} left`,
+          savePath
         ]
           .filter(Boolean)
           .join(' · ')
         break
       case 'queued':
-        detail = `${schedule?.enabled && !scheduleWindow(schedule, now).allowed ? (scheduleMessage(schedule, now) ?? 'Waiting for a turn') : 'Waiting for a turn'} · ${sizes}`
+        detail = [
+          schedule?.enabled && !scheduleWindow(schedule, now).allowed
+            ? (scheduleMessage(schedule, now) ?? 'Waiting for a turn')
+            : 'Waiting for a turn',
+          sizes,
+          savePath
+        ]
+          .filter(Boolean)
+          .join(' · ')
         break
       case 'paused':
-        detail = wanted > 0 ? `Paused at ${percent}% · ${sizes}` : `Paused · ${sizes}`
+        detail = [
+          wanted > 0 ? `Paused at ${percent}%` : 'Paused',
+          sizes,
+          elapsed,
+          savePath
+        ]
+          .filter(Boolean)
+          .join(' · ')
         break
       default:
-        detail = describeError(download.error ?? 'Something went wrong')
+        detail = [describeError(download.error ?? 'Something went wrong'), savePath]
+          .filter(Boolean)
+          .join(' · ')
         tone = 'text-[var(--color-danger)]'
     }
   }
@@ -723,7 +781,12 @@ const DownloadRow = memo(function DownloadRow({
                   </Tooltip>
                 )}
                 {speed && (
-                  <span className="font-mono text-[12.5px] font-medium tabular-nums">{speed}</span>
+                  <span
+                    data-testid="download-row-speed"
+                    className="font-mono text-[12.5px] font-medium tabular-nums"
+                  >
+                    {speed}
+                  </span>
                 )}
               </div>
             )}
@@ -749,7 +812,13 @@ const DownloadRow = memo(function DownloadRow({
               ))}
             </div>
           )}
-          <div className={`truncate font-mono text-[11.5px] leading-tight ${tone}`}>{detail}</div>
+          <div
+            data-testid="download-row-detail"
+            title={missing ? undefined : item.destinationPath}
+            className={`truncate font-mono text-[11.5px] leading-tight ${tone}`}
+          >
+            {detail}
+          </div>
         </div>
       </button>
       {action && (
