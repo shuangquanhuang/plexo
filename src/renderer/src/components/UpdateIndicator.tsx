@@ -1,6 +1,6 @@
 import { DOWNLOAD_PAGE } from '@shared/links'
-import type { UpdateState } from '@shared/types'
-import { CircleAlert, CircleArrowUp } from 'lucide-react'
+import type { BuildIdentity, UpdateState } from '@shared/types'
+import { Check, CircleAlert, CircleArrowUp, Copy } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Button } from './ui/button'
 import { Switch } from './ui/switch'
@@ -108,25 +108,51 @@ export function UpdateIndicator(): React.JSX.Element | null {
   )
 }
 
+function buildClipboardText(build: BuildIdentity): string {
+  return `${build.label}\nVersion ${build.version}`
+}
+
+function BuildIdentityCard({ build }: { build: BuildIdentity }): React.JSX.Element {
+  const [copied, setCopied] = useState(false)
+  const copy = async (): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(buildClipboardText(build))
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 2000)
+    } catch {
+      // Ignore clipboard write failures
+    }
+  }
+  return (
+    <div className="relative grid gap-1.5 rounded-lg border-[0.5px] border-border bg-muted/40 px-3 py-2.5 pr-10">
+      <div className="font-sans text-[12px] font-semibold tracking-wide text-muted-foreground uppercase">
+        Build / 构建
+      </div>
+      <div className="font-mono text-[12.5px] leading-snug break-all" data-testid="build-identity">
+        {build.label}
+      </div>
+      <div className="font-mono text-[11.5px] text-muted-foreground">Version {build.version}</div>
+      <button
+        type="button"
+        aria-label={copied ? 'Copied' : 'Copy build info'}
+        title={copied ? 'Copied' : 'Copy build info'}
+        data-testid="build-identity-copy"
+        onClick={() => void copy()}
+        className="absolute right-2 bottom-2 flex size-7 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {copied ? <Check size={14} strokeWidth={1.8} /> : <Copy size={14} strokeWidth={1.5} />}
+      </button>
+    </div>
+  )
+}
+
 export function UpdatesPage(): React.JSX.Element {
   const update = useUpdateState()
   const build = window.plexo.initialState.build
   return (
     <div className="grid gap-3">
       <h2 className="font-semibold">Updates</h2>
-      {build && (
-        <div className="grid gap-1.5 rounded-lg border-[0.5px] border-border bg-muted/40 px-3 py-2.5">
-          <div className="font-sans text-[12px] font-semibold tracking-wide text-muted-foreground uppercase">
-            Build / 构建
-          </div>
-          <div className="font-mono text-[12.5px] leading-snug break-all" data-testid="build-identity">
-            {build.label}
-          </div>
-          <div className="font-mono text-[11.5px] text-muted-foreground">
-            Version {build.version}
-          </div>
-        </div>
-      )}
+      {build && <BuildIdentityCard build={build} />}
       <label className="flex items-center justify-between gap-3 font-medium">
         Update automatically
         <Switch

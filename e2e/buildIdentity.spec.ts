@@ -18,6 +18,24 @@ test.describe('build identity @smoke', () => {
     await expect(identity).toBeVisible()
     await expect(identity).toContainText(build!.sha)
     await expect(identity).toHaveText(build!.label)
+    const copy = dialog.getByTestId('build-identity-copy')
+    await expect(copy).toBeVisible()
+
+    await plexo.page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            document.body.dataset.copiedBuild = text
+          }
+        }
+      })
+    })
+    await copy.click()
+    await expect(dialog.getByRole('button', { name: 'Copied' })).toBeVisible()
+    expect(await plexo.page.locator('body').getAttribute('data-copied-build')).toBe(
+      `${build!.label}\nVersion ${build!.version}`
+    )
 
     // Same short SHA as the repo HEAD used to package this binary (when built from a clean tree).
     const head = execSync('git rev-parse --short HEAD', { encoding: 'utf8' }).trim()
