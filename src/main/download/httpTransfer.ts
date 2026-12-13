@@ -25,6 +25,7 @@ import {
   type Action,
   type Snapshot
 } from './concurrency'
+import { handoffScore, STALL_HANDOFF_MS, standbyQuietMs } from './pbTuning'
 import { downloadChunk, fetchRange, HttpStatusError, RemoteChangedError } from './chunkDownloader'
 import { compareVersion, type FileVersion } from './fileVersion'
 import { interleave, MAX_STREAMS_PER_NETWORK, startingStreams } from './plan'
@@ -82,6 +83,8 @@ interface Attempt {
   response: { ttfbMs: number; reusedSocket: boolean } | null
   /** Quiet or crawling: scheduler prefers a cross-NIC hedge. */
   stalled: boolean
+  /** Standby/rescue stream: its bytes must not reset the primary stall clock (PB PrimaryTraffic). */
+  standby: boolean
 }
 
 /** What became of an attempt's request. */
@@ -187,17 +190,30 @@ const MAX_REFRESHES_PER_BLOCK = 2
 const SCHEDULER_POLICY: SchedulerPolicy = {
   hedgeAfterMs: testKnobs.hedgeAfterMs,
   maxHedgesPerBlock: 2,
-  startupMs: 1000,
+  // PB local connects are short; 1 s startup made stall hedges too pessimistic.
+  startupMs: 200,
   minSplitBytes: 256 * 1024,
-  stallHedgeAfterMs: Math.max(250, Math.floor(testKnobs.hedgeAfterMs / 2))
+  // FastRetry-style cross-NIC handoff — independent of the long healthy-hedge window.
+  stallHedgeAfterMs: STALL_HANDOFF_MS
 }
-/** No useful bytes on a network for this long while work remains: Standby spare stream. */
+/** Fallback when the NIC has no speed reading yet (cold Standby). */
 const NETWORK_STALL_MS = 165
+/** Bulk multi-homed idle poll (PB PollMs = 20). */
+const BULK_IDLE_POLL_MS = 20
 
 /** What a split fetched ahead of its block's frontier before it ended, and who fetched it. */
 interface AheadSegment extends Segment {
   networkId: string
   streamId: number
+}
+
+interface NicTraffic {
+  received: number
+  aliveAt: number
+  /** Only primary (non-standby) bytes — StandbyAllowed must not reset on its own writes. */
+  primaryAliveAt: number
+  /** Measured connect/TTFB sample for hot Standby quiet window. */
+  latencyMs: number
 }
 
 /** Whether the file can be fetched in parts. Otherwise one request has to carry all of it: one
@@ -355,7 +371,7 @@ export class HttpTransfer implements Transfer {
   private aheadByBlock = new Map<number, AheadSegment[]>()
   /** By network id: everything its streams have received, and when it last showed it was alive —
    * received something, or came into use. */
-  private traffic = new Map<string, { received: number; aliveAt: number }>()
+  private traffic = new Map<string, NicTraffic>()
   /** By network id: until when the server asked (Retry-After) not to be sent new requests over
    * it. */
   private holdUntil = new Map<string, number>()
@@ -476,7 +492,11 @@ export class HttpTransfer implements Transfer {
                 Math.min(starting, this.concurrency?.limit(network.id) ?? starting)
               )
             : live.length
-      if (joining.includes(network)) this.trafficOf(network.id).aliveAt = now
+      if (joining.includes(network)) {
+        const t = this.trafficOf(network.id)
+        t.aliveAt = now
+        t.primaryAliveAt = now
+      }
       if (live.length > target) this.retireStreams(network.id, live.length - target)
       // Streams kept from before a pause start again.
       for (const chunk of live.slice(0, target)) {
@@ -546,7 +566,10 @@ export class HttpTransfer implements Transfer {
   }
 
   systemResumed(now: number): void {
-    for (const traffic of this.traffic.values()) traffic.aliveAt = now
+    for (const traffic of this.traffic.values()) {
+      traffic.aliveAt = now
+      traffic.primaryAliveAt = now
+    }
     for (const self of this.chunkRuntimes.values()) {
       self.warmSince = now
       self.slowSince = null
@@ -594,10 +617,36 @@ export class HttpTransfer implements Transfer {
     )
   }
 
-  private trafficOf(networkId: string): { received: number; aliveAt: number } {
+  private trafficOf(networkId: string): NicTraffic {
     let traffic = this.traffic.get(networkId)
-    if (!traffic) this.traffic.set(networkId, (traffic = { received: 0, aliveAt: 0 }))
+    if (!traffic) {
+      this.traffic.set(
+        networkId,
+        (traffic = { received: 0, aliveAt: 0, primaryAliveAt: 0, latencyMs: 15 })
+      )
+    }
     return traffic
+  }
+
+  /** Whether this stream is the Standby spare above the lane ceiling. */
+  private isStandbyStream(networkId: string): boolean {
+    if (!this.concurrency) return false
+    const live = this.liveStreams(networkId).length
+    return live > this.concurrency.limit(networkId)
+  }
+
+  /** PB FastRetry scores: R / (1 + active downloading streams). */
+  private handoffScores(): Map<string, number> {
+    const scores = new Map<string, number>()
+    for (const network of this.runtime.state.networks) {
+      if (network.status !== 'on') continue
+      let active = 0
+      for (const chunk of this.liveStreams(network.id)) {
+        if (this.chunkRuntimes.get(chunk.id)?.attempt) active++
+      }
+      scores.set(network.id, handoffScore(network.speedBytesPerSec || 0, active))
+    }
+    return scores
   }
 
   private startStreams(chunks: HttpStreamState[]): void {
@@ -780,6 +829,7 @@ export class HttpTransfer implements Transfer {
         : work.kind === 'hedge' || this.runtime.requestPayload.supportsRanges
           ? block.bytesDownloaded
           : 0
+    const standby = this.isStandbyStream(chunk.interfaceId)
     const attempt: Attempt = {
       kind: work.kind,
       block,
@@ -799,7 +849,8 @@ export class HttpTransfer implements Transfer {
       abort: new AbortController(),
       abortReason: null,
       response: null,
-      stalled: false
+      stalled: false,
+      standby
     }
 
     if (work.kind === 'primary') {
@@ -916,6 +967,14 @@ export class HttpTransfer implements Transfer {
     const traffic = this.trafficOf(chunk.interfaceId)
     traffic.received += deltaBytes
     traffic.aliveAt = now
+    // PB: only primary traffic resets the Standby quiet clock.
+    const attempt = self.attempt
+    if (attempt && !attempt.standby && attempt.kind === 'primary') {
+      traffic.primaryAliveAt = now
+    }
+    if (attempt?.response?.ttfbMs) {
+      traffic.latencyMs = Math.min(200, Math.max(1, attempt.response.ttfbMs))
+    }
     const network = this.network(chunk.interfaceId)
     if (network.status === 'unreachable') {
       // Through again: the next reconcile gives it back its streams.
@@ -1347,13 +1406,16 @@ export class HttpTransfer implements Transfer {
         if (self?.attempt) writing++
         if (self?.attempt?.writeWaiting) held++
       }
-      const aliveAt = this.trafficOf(id).aliveAt
+      const traffic = this.trafficOf(id)
+      // Primary-only clock: Standby writes must not clear stalled (PB PrimaryTraffic).
+      const primaryAt = traffic.primaryAliveAt || traffic.aliveAt
+      const quietMs = standbyQuietMs(network.speedBytesPerSec || 0, traffic.latencyMs)
       const stalled =
         waiting > 0 &&
         streams > 0 &&
         answered >= streams &&
-        aliveAt > 0 &&
-        now - aliveAt >= NETWORK_STALL_MS
+        primaryAt > 0 &&
+        now - primaryAt >= quietMs
       if (network.speedBytesPerSec > (this.peakSpeed.get(id) ?? 0)) {
         this.peakSpeed.set(id, network.speedBytesPerSec)
       }
@@ -1480,7 +1542,7 @@ export class HttpTransfer implements Transfer {
             speedBytesPerSec: self.lastBlockSpeed || undefined
           },
           Date.now(),
-          SCHEDULER_POLICY
+          { ...SCHEDULER_POLICY, handoffScore: this.handoffScores() }
         )
         if (!work) {
           this.goIdle(chunk)
@@ -1490,7 +1552,10 @@ export class HttpTransfer implements Transfer {
             this.runtime.blocks.some((b) => b.status === 'pending' || b.status === 'downloading')
           ) {
             this.host.scheduleUpdate()
-            await delay(IDLE_POLL_MS, self.wait)
+            const bulk =
+              this.runtime.requestPayload.totalBytes >= BULK_FILE_BYTES &&
+              this.runtime.state.networks.filter((n) => n.enabled).length >= 2
+            await delay(bulk ? BULK_IDLE_POLL_MS : IDLE_POLL_MS, self.wait)
             continue
           }
           chunk.status = 'completed'

@@ -83,6 +83,9 @@ export interface SchedulerPolicy {
    * has been going this long (defaults to half of hedgeAfterMs). Cross-NIC handoff for slow
    * tails without duplicating every healthy block. */
   stallHedgeAfterMs?: number
+  /** Optional NIC scores for FastRetry ordering: higher = preferred handoff target.
+   * When set, a stalled cross-NIC hedge is only given to the best-scoring free NIC. */
+  handoffScore?: ReadonlyMap<string, number>
 }
 
 export interface Requester {
@@ -279,6 +282,27 @@ function nextHedgeTarget(
     )
     if (holders.has(who.networkId) && otherNetworkFree) continue
 
+    // PB FastRetry: hand off to the NIC with the best R/(1+active) among free cross-NIC options.
+    if (stalled && crossNic && policy.handoffScore && policy.handoffScore.size > 0) {
+      let bestId = who.networkId
+      let best = policy.handoffScore.get(who.networkId) ?? 0
+      for (const stream of state.streams) {
+        if (
+          holders.has(stream.interfaceId) ||
+          stream.status !== 'pending' ||
+          state.avoid.get(index) === stream.interfaceId
+        ) {
+          continue
+        }
+        const score = policy.handoffScore.get(stream.interfaceId) ?? 0
+        if (score > best) {
+          best = score
+          bestId = stream.interfaceId
+        }
+      }
+      if (bestId !== who.networkId) continue
+    }
+
     const remaining = (primary.end ?? block.rangeEnd - block.rangeStart + 1) - block.bytesDownloaded
     if (remaining <= 0) continue
     // A holder that has gone quiet has no finish time at all.
@@ -288,10 +312,9 @@ function nextHedgeTarget(
         return speed ? (remaining / speed) * 1000 : Infinity
       })
     )
-    // Worth it only if the requester would finish clearly sooner. Cross-NIC handoff of a stalled
-    // holder only needs to beat it (1.25×), not cut the ETA in half — spare work without
-    // blindly duplicating every healthy block. Unknown speed still waits out waitMs of ETA.
-    const margin = stalled && crossNic ? 1.25 : 2
+    // Worth it only if the requester would finish clearly sooner. Stalled cross-NIC FastRetry
+    // uses a tighter margin (1.1×) — PB hands the suffix to the healthier path promptly.
+    const margin = stalled && crossNic ? 1.1 : 2
     const worthIt = who.speedBytesPerSec
       ? eta >= margin * (policy.startupMs + (remaining / who.speedBytesPerSec) * 1000)
       : eta >= waitMs

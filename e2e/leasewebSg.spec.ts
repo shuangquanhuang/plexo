@@ -19,7 +19,7 @@ const FILES = [
 test.describe('Leaseweb Singapore speed @speed', () => {
   test.use({
     appEnv: {
-      // Match PB large-file Range batch scale (16 MiB); 64 KiB default was ~10 MB/s.
+      // PB hot batch up to 32 MiB; leave Auto streams; stall handoff is independent of hedge.
       PLEXO_E2E_BLOCK_BYTES: String(16 * MIB),
       PLEXO_E2E_STREAMS: '',
       PLEXO_E2E_HEDGE_MS: '2000'

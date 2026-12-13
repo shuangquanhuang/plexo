@@ -1,3 +1,5 @@
+import { standbyExtra as hotStandbyExtra } from './pbTuning'
+
 // How many streams each network runs. After Gopeed/aria2 for the refusal and disk rules, and
 // after Personal Bond's LaneControl when a network reports its useful speed: growth past the warm
 // count is kept only if it actually raises throughput.
@@ -80,7 +82,8 @@ export const BULK_FILE_BYTES = 256 * 1024 * 1024
 export const TRIAL_GAIN = 0.05
 /** Ticks to wait after a reverted trial before probing again. */
 export const TRIAL_COOLDOWN_TICKS = 4
-/** One temporary stream above the ceiling while the network reports stalled. */
+/** One temporary stream above the ceiling while the network reports stalled (cold path).
+ * Hot paths use standbyExtra() from pbTuning (up to 2). */
 export const STANDBY_EXTRA = 1
 /** Past warm, skip +1 trials once this NIC is already moving this fast — more streams then hurt. */
 export const SATURATED_BYTES_PER_SEC = 80 * 1024 * 1024
@@ -240,7 +243,10 @@ export class ConcurrencyController {
         if (entry.limit >= this.maxPerNetwork) this.ceilings.delete(id)
       }
       const ceiling = this.limit(id)
-      const standby = network.stalled && !diskHolds ? STANDBY_EXTRA : 0
+      const standby =
+        network.stalled && !diskHolds
+          ? hotStandbyExtra(network.bytesPerSec ?? 0)
+          : 0
       const allowed = ceiling + standby
       if (streams > allowed) {
         actions.push({ kind: 'retire', networkId: id, count: streams - allowed })

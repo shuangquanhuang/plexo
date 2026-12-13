@@ -13,8 +13,8 @@ const MIB = 1024 * 1024
  * download up. Splits share out only what free streams can take over at the very end. */
 export const DEFAULT_MAX_BLOCK_BYTES = 8 * MIB
 
-/** Large WAN transfers: PB batches up to 16–32 MiB per Range; 8 MiB leaves more round-trips. */
-export const BULK_MAX_BLOCK_BYTES = 16 * MIB
+/** Large WAN transfers: PB batches up to 32 MiB per Range when hot (R×T/C). */
+export const BULK_MAX_BLOCK_BYTES = 32 * MIB
 
 /** Files at least this large use BULK_MAX_BLOCK_BYTES when the caller does not override. */
 export const BULK_PLAN_FILE_BYTES = 256 * MIB
@@ -83,10 +83,13 @@ export function planDownload(request: PlanRequest): DownloadPlan {
     return { blockSizeBytes: Math.max(totalBytes, 0), blockCount: 1 }
   }
 
-  const defaultMax =
-    totalBytes >= BULK_PLAN_FILE_BYTES ? BULK_MAX_BLOCK_BYTES : DEFAULT_MAX_BLOCK_BYTES
+  // PB BatchSize R×T/C for multi-homed bulk: prefer larger Ranges (up to 32 MiB) so WAN mean
+  // is not eaten by per-request RTT. Single-NIC / small files keep the 8 MiB default.
+  const multiBulk = totalBytes >= BULK_PLAN_FILE_BYTES && networkCount >= 2
+  const defaultMax = multiBulk ? BULK_MAX_BLOCK_BYTES : DEFAULT_MAX_BLOCK_BYTES
   const maxBlockBytes = request.maxBlockBytes ?? defaultMax
-  const targetBlocks = networkCount * MAX_STREAMS_PER_NETWORK * BLOCKS_PER_STREAM
+  const streamBudget = multiBulk ? 8 : MAX_STREAMS_PER_NETWORK
+  const targetBlocks = networkCount * streamBudget * BLOCKS_PER_STREAM
   const blockSizeBytes = clamp(
     Math.ceil(totalBytes / targetBlocks),
     Math.min(MIN_BLOCK_BYTES, maxBlockBytes),
