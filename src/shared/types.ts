@@ -603,6 +603,16 @@ export const DOWNLOADS_AT_ONCE = { default: 2, min: 1, max: 4 }
 export const SPEED_HISTORY_SECONDS = 60
 export const DEFAULT_SLOW_MODE_SPEED = 2 * 1024 ** 2
 
+/** Git commit baked into this install at package time (no live `.git` lookup). */
+export interface BuildIdentity {
+  sha: string
+  subject: string
+  /** `sha — subject` for Settings display. */
+  label: string
+  /** `app.getVersion()` product version, e.g. `1.0.0`. */
+  version: string
+}
+
 /** Everything the renderer needs for its first paint, read synchronously by the preload so no
  * saved value flashes in over a default a moment after launch. */
 export interface InitialState {
@@ -624,6 +634,8 @@ export interface InitialState {
   /** This computer has no keychain to seal a proxy's password with: one typed is kept only until
    * Plexo quits (see main/settings.ts). */
   noKeychain?: boolean
+  /** Packaged git identity for Settings → Updates. */
+  build?: BuildIdentity
 }
 
 interface StartDownloadRequestBase {

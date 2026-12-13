@@ -1,5 +1,6 @@
 import { stat, statfs } from 'node:fs/promises'
 import {
+  app,
   clipboard,
   dialog,
   ipcMain,
@@ -9,6 +10,7 @@ import {
   type BrowserWindow,
   type IpcMainInvokeEvent
 } from 'electron'
+import { buildIdentity } from '../buildIdentity'
 import { reportFailure, reportingAvailability, setReporting } from '../reporting'
 import { IpcChannels } from '../../shared/ipc-channels'
 import type { IpcContract } from '../../shared/ipc-contract'
@@ -181,6 +183,7 @@ export function registerIpcHandlers(getWindow: () => BrowserWindow | null): Down
           ),
           new Promise<boolean>((resolve) => setTimeout(resolve, DESTINATION_CHECK_MS, false))
         ]))
+      const identity = buildIdentity()
       event.returnValue = {
         v1ErrorReporting: settings.v1ErrorReporting,
         reportingAvailability: reportingAvailability(),
@@ -197,11 +200,13 @@ export function registerIpcHandlers(getWindow: () => BrowserWindow | null): Down
         speedUnit: settings.speedUnit ?? 'bytes',
         destinationDir: destinationExists ? effectiveDir : undefined,
         defaultDestinationDir: settings.defaultDestinationDir,
+        build: { ...identity, version: app.getVersion() },
         ...(!canSealPasswords() && { noKeychain: true })
       } satisfies InitialState
     } catch (error) {
       console.error('[plexo] failed to read initial state', error)
       // No getPath() here — it may be what threw. An empty destination just keeps Start disabled.
+      const identity = buildIdentity()
       event.returnValue = {
         reportingAvailability: 'unconfigured',
         homeDir: '',
@@ -211,7 +216,8 @@ export function registerIpcHandlers(getWindow: () => BrowserWindow | null): Down
         downloadsAtOnce: DOWNLOADS_AT_ONCE.default,
         slowMode: false,
         slowModeSpeed: DEFAULT_SLOW_MODE_SPEED,
-        speedUnit: 'bytes'
+        speedUnit: 'bytes',
+        build: { ...identity, version: app.getVersion() }
       } satisfies InitialState
     }
   })
