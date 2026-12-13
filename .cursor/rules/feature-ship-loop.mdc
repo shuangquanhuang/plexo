@@ -1,0 +1,16 @@
+---
+description: Every plexo feature must be self-tested, committed, pushed, packaged, and silently installed locally
+alwaysApply: true
+---
+
+# Feature ship loop (plexo)
+
+After finishing each user-facing feature (not docs-only / questions):
+
+1. **Self-test** — typecheck and/or targeted e2e/unit that covers the change.
+2. **Commit** — clear message on the working branch (`cursor/…-333e`).
+3. **Push** — `fork/<branch>` and update `fork/main` when that is the delivery remote.
+4. **Package** — `npm run build:win`.
+5. **Install** — silent NSIS: `dist\plexo-1.0.0-setup.exe /S` → `%LOCALAPPDATA%\Programs\plexo\plexo.exe`. Confirm install matches HEAD when the change is in the packaged app.
+
+Do not leave a feature only in the working tree or only committed without package+install when the user needs to run the app locally.
