@@ -84,8 +84,12 @@ export interface SchedulerPolicy {
    * tails without duplicating every healthy block. */
   stallHedgeAfterMs?: number
   /** Optional NIC scores for FastRetry ordering: higher = preferred handoff target.
-   * When set, a stalled cross-NIC hedge is only given to the best-scoring free NIC. */
+   * When set, a cross-NIC hedge is only given to the best-scoring free NIC. */
   handoffScore?: ReadonlyMap<string, number>
+  /** Healthy cross-NIC partial-window ETA margin (default 1.15). */
+  partialHandoffMargin?: number
+  /** Healthy cross-NIC wait before considering a lagging holder (defaults to hedgeAfterMs). */
+  partialHedgeAfterMs?: number
 }
 
 export interface Requester {
@@ -269,7 +273,8 @@ function nextHedgeTarget(
     const holders = new Set(racing.map((attempt) => attempt.networkId))
     const crossNic = !holders.has(who.networkId)
     const stalled = racing.some((attempt) => attempt.stalled)
-    const waitMs = stalled && crossNic ? stallAfter : policy.hedgeAfterMs
+    const partialAfter = policy.partialHedgeAfterMs ?? policy.hedgeAfterMs
+    const waitMs = stalled && crossNic ? stallAfter : crossNic ? partialAfter : policy.hedgeAfterMs
     // Speeds only mean something once every attempt has been going a while. A stalled holder on
     // another NIC is raced sooner (cross-NIC handoff / Standby-style spare request).
     if (racing.some((attempt) => now - attempt.startedAt < waitMs)) continue
@@ -282,8 +287,9 @@ function nextHedgeTarget(
     )
     if (holders.has(who.networkId) && otherNetworkFree) continue
 
-    // PB FastRetry: hand off to the NIC with the best R/(1+active) among free cross-NIC options.
-    if (stalled && crossNic && policy.handoffScore && policy.handoffScore.size > 0) {
+    // PB FastRetry / partial attack: prefer the NIC with best R/(1+active) for cross-NIC rescue
+    // (Eth rescuing Wi-Fi tails when its score is higher), stalled or healthy-but-lagging.
+    if (crossNic && policy.handoffScore && policy.handoffScore.size > 0) {
       let bestId = who.networkId
       let best = policy.handoffScore.get(who.networkId) ?? 0
       for (const stream of state.streams) {
@@ -312,9 +318,11 @@ function nextHedgeTarget(
         return speed ? (remaining / speed) * 1000 : Infinity
       })
     )
-    // Worth it only if the requester would finish clearly sooner. Stalled cross-NIC FastRetry
-    // uses a tighter margin (1.1×) — PB hands the suffix to the healthier path promptly.
-    const margin = stalled && crossNic ? 1.1 : 2
+    // Worth it only if the requester would finish clearly sooner.
+    // Stalled cross-NIC: 1.1×. Healthy cross-NIC partial windows: PARTIAL_HANDOFF_MARGIN
+    // (attack both_low / partial without waiting for a full stall). Same-NIC hedges stay at 2×.
+    const partialMargin = policy.partialHandoffMargin ?? 1.15
+    const margin = stalled && crossNic ? 1.1 : crossNic ? partialMargin : 2
     const worthIt = who.speedBytesPerSec
       ? eta >= margin * (policy.startupMs + (remaining / who.speedBytesPerSec) * 1000)
       : eta >= waitMs

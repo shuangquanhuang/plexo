@@ -74,10 +74,16 @@ export const BULK_WARM_STREAMS = 4
 export const BULK_START_CAP = 5
 /** Personal Bond LinkShare: 8 request permits per NIC process-wide. */
 export const LINK_SHARE_PER_NETWORK = 8
-/** High-speed multi-homed large files: per-NIC worker ceiling (PB maxStreams when bulk). */
+/**
+ * Multi-homed bulk per-NIC worker ceiling (PB historical-A peak ~7/NIC; LinkShare=8).
+ * Do not lower this for 1000mb — hard caps at 5–6 regressed the 191.61 envelope to ~176.
+ * Underperform climb is blocked via softFreeze instead of lowering the ceiling.
+ */
 export const BULK_MAX_STREAMS_PER_NETWORK = 8
 /** Files at least this large use the bulk warm floors / LinkShare cap above. */
 export const BULK_FILE_BYTES = 256 * 1024 * 1024
+/** PathMemory stream-cap threshold for very large multi-homed downloads (10000mb class). */
+export const LONG_TRANSFER_BYTES = 2 * 1024 * 1024 * 1024
 /** Keep a trial stream only if useful speed rose by at least this fraction (LaneControl). */
 export const TRIAL_GAIN = 0.05
 /** Ticks to wait after a reverted trial before probing again. */
@@ -201,6 +207,16 @@ interface LaneState {
   /** Best sustained useful speed seen at bestLimit. */
   sustained: number
   bestLimit: number
+  /** Snapshot.now when this lane first looked saturated this streak; 0 = not saturated. */
+  saturatedSince: number
+}
+
+export type ConcurrencyOptions = {
+  /**
+   * Multi-homed bulk: do not recover from underperform by climbing past warm/bestLimit
+   * (that ramp produced peakStreams ~19). Paid +1 trials below SATURATED still run.
+   */
+  softFreeze?: boolean
 }
 
 export class ConcurrencyController {
@@ -213,6 +229,7 @@ export class ConcurrencyController {
   private readonly lanes = new Map<string, LaneState>()
   /** Earliest snapshot.now (ms) another NIC may open a +1 trial (PB nextTrial stagger). */
   private nextTrialAt = 0
+  private readonly softFreeze: boolean
 
   constructor(
     /** The most streams a network may run. */
@@ -220,8 +237,11 @@ export class ConcurrencyController {
     /** false: keep each network at maxPerNetwork (the user's pick) rather than doubling to it. */
     private readonly grows = true,
     /** The most a network may run for this download's share of it now (see the rules above). */
-    private readonly share: (networkId: string) => number = () => Infinity
-  ) {}
+    private readonly share: (networkId: string) => number = () => Infinity,
+    options: ConcurrencyOptions = {}
+  ) {
+    this.softFreeze = options.softFreeze === true
+  }
 
   tick(snapshot: Snapshot): Action[] {
     const actions: Action[] = []
@@ -352,7 +372,8 @@ export class ConcurrencyController {
           reference: 0,
           cooldown: 0,
           sustained: 0,
-          bestLimit: WARM_STREAMS_PER_NETWORK
+          bestLimit: WARM_STREAMS_PER_NETWORK,
+          saturatedSince: 0
         })
       )
     }
@@ -392,12 +413,23 @@ export class ConcurrencyController {
         lane.sustained = bytesPerSec
         lane.bestLimit = streams
       }
+      if (lane.saturatedSince === 0) lane.saturatedSince = now
       return 0
     }
 
     // Underperforming vs a known better limit: allow a fresh trial after cooldown.
     const under =
       lane.sustained > 0 && bytesPerSec > 0 && bytesPerSec < 0.7 * lane.sustained && streams > 1
+    // Multi-homed bulk: do not recover by climbing past warm/bestLimit. That climb is how
+    // both 1000mb and 10000mb drifted to peakStreams ~19. Paid +1 trials when not under
+    // still run below SATURATED (80) — only the panic re-trial is blocked.
+    if (
+      under &&
+      this.softFreeze &&
+      streams >= Math.max(BULK_WARM_STREAMS, lane.bestLimit)
+    ) {
+      return 0
+    }
     if (lane.cooldown > 0 && !under) return 0
     if (streams >= allowed) return 0
     // Stagger trials across NICs (PB nextTrial += 0.95s). Underperforming recovery may still fire.

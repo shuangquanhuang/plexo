@@ -6,6 +6,7 @@ import {
   DISK_STALLED_MS,
   DiskWatch,
   RECOVER_MS,
+  BULK_MAX_STREAMS_PER_NETWORK,
   BULK_START_CAP,
   BULK_WARM_STREAMS,
   bulkStartStreams,
@@ -498,6 +499,35 @@ test.describe('speed-aware growth (LaneControl-style)', () => {
       controller.tick({
         now: 0,
         networks: [network('a', BULK_WARM_STREAMS, { bytesPerSec: 90 * 1024 * 1024 })],
+        spareWork: 1000
+      })
+    ).toEqual([])
+  })
+
+  test('multi-homed softFreeze stops underperform climb past warm', () => {
+    const controller = new ConcurrencyController(BULK_MAX_STREAMS_PER_NETWORK, true, () => Infinity, {
+      softFreeze: true
+    })
+    controller.prefer('a', BULK_WARM_STREAMS)
+    // Seed a strong sustained reading at warm.
+    controller.tick({
+      now: 1_000,
+      networks: [
+        network('a', BULK_WARM_STREAMS, {
+          bytesPerSec: 90 * 1024 * 1024
+        })
+      ],
+      spareWork: 1000
+    })
+    // Drop well under the sustained peak — must not panic-climb (that caused peakStreams 19).
+    expect(
+      controller.tick({
+        now: 5_000,
+        networks: [
+          network('a', BULK_WARM_STREAMS, {
+            bytesPerSec: 40 * 1024 * 1024
+          })
+        ],
         spareWork: 1000
       })
     ).toEqual([])

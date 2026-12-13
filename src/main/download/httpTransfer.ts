@@ -22,10 +22,17 @@ import {
   DISK_RECOVER_MS,
   DiskWatch,
   LINK_SHARE_PER_NETWORK,
+  LONG_TRANSFER_BYTES,
   type Action,
   type Snapshot
 } from './concurrency'
-import { handoffScore, STALL_HANDOFF_MS, standbyQuietMs } from './pbTuning'
+import {
+  handoffScore,
+  PARTIAL_HANDOFF_MARGIN,
+  SHORT_TAIL_BYTES,
+  STALL_HANDOFF_MS,
+  standbyQuietMs
+} from './pbTuning'
 import { downloadChunk, fetchRange, HttpStatusError, RemoteChangedError } from './chunkDownloader'
 import { compareVersion, type FileVersion } from './fileVersion'
 import { interleave, MAX_STREAMS_PER_NETWORK, startingStreams } from './plan'
@@ -85,6 +92,11 @@ interface Attempt {
   stalled: boolean
   /** Standby/rescue stream: its bytes must not reset the primary stall clock (PB PrimaryTraffic). */
   standby: boolean
+  /**
+   * Contiguous pending blocks covered by this primary's Range without splicing the blocks
+   * array (keeps block.index === array position). Advanced from the same byte stream.
+   */
+  tailBlocks: HttpBlockState[]
 }
 
 /** What became of an attempt's request. */
@@ -194,10 +206,11 @@ const SCHEDULER_POLICY: SchedulerPolicy = {
   startupMs: 200,
   minSplitBytes: 256 * 1024,
   // FastRetry-style cross-NIC handoff — independent of the long healthy-hedge window.
-  stallHedgeAfterMs: STALL_HANDOFF_MS
+  stallHedgeAfterMs: STALL_HANDOFF_MS,
+  // Attack partial / both_low: earlier healthy cross-NIC rescue (Eth→Wi-Fi tails).
+  partialHandoffMargin: PARTIAL_HANDOFF_MARGIN,
+  partialHedgeAfterMs: Math.max(STALL_HANDOFF_MS * 2, 600)
 }
-/** Fallback when the NIC has no speed reading yet (cold Standby). */
-const NETWORK_STALL_MS = 165
 /** Bulk multi-homed idle poll (PB PollMs = 20). */
 const BULK_IDLE_POLL_MS = 20
 
@@ -233,11 +246,16 @@ function concurrencyFor(
   const picked = pickedStreams(request)
   if (picked !== undefined) return new ConcurrencyController(picked, false)
   // PB LinkShare = 8/NIC. Multi-homed bulk also caps workers at 8 (historical A peak ~7/NIC).
+  // softFreeze blocks underperform climb past warm (1000mb hit peakStreams 19 without it);
+  // saturated stop stays at 80 MiB/s (the 50 MiB/s early freeze was what softened 191→~176).
   const multiBulk =
     request.totalBytes >= BULK_FILE_BYTES && (request.interfaceIds?.length ?? 0) >= 2
   const maxPer = multiBulk ? BULK_MAX_STREAMS_PER_NETWORK : MAX_STREAMS_PER_NETWORK
-  return new ConcurrencyController(maxPer, true, (networkId) =>
-    Math.floor(LINK_SHARE_PER_NETWORK / Math.max(1, host.downloadsOn(networkId)))
+  return new ConcurrencyController(
+    maxPer,
+    true,
+    (networkId) => Math.floor(LINK_SHARE_PER_NETWORK / Math.max(1, host.downloadsOn(networkId))),
+    { softFreeze: multiBulk }
   )
 }
 
@@ -389,6 +407,8 @@ export class HttpTransfer implements Transfer {
   private peakSpeed = new Map<string, number>()
   /** Peak live stream count per network this run. */
   private peakStreamsByNetwork = new Map<string, number>()
+  /** NICs that already got an independent TCP preheat this run. */
+  private preheated = new Set<string>()
 
   constructor(
     private readonly runtime: HttpTransferTarget,
@@ -397,6 +417,37 @@ export class HttpTransfer implements Transfer {
     this.acceptedVersions = [requestedVersion(runtime.requestPayload)]
     this.concurrency = concurrencyFor(runtime.requestPayload, host)
     this.applyPathHints()
+    this.kickPreheat()
+  }
+
+  /**
+   * Open one throwaway connection per enabled NIC with Range 0-0 so the OS/TCP stack is warm.
+   * Uses a dedicated StreamConnection — never the workers' shared sockets — and never awaits
+   * in the download path (blocking preheat previously stalled workers at 0 B/s).
+   */
+  private kickPreheat(): void {
+    if (!this.runtime.requestPayload.supportsRanges) return
+    const { url, browser } = this.runtime.requestPayload
+    for (const network of this.runtime.state.networks) {
+      if (!network.enabled || network.status === 'off') continue
+      if (this.preheated.has(network.id)) continue
+      this.preheated.add(network.id)
+      const nicId = network.id
+      const conn = new StreamConnection(() => this.host.networks.find(nicId), {
+        timeoutMs: Math.min(testKnobs.stallTimeoutMs, 8_000),
+        connectTimeoutMs: Math.min(testKnobs.connectTimeoutMs, 5_000),
+        proxy: () => this.host.getProxyForInterface?.(nicId)
+      })
+      void fetchRange(url, 0, 0, conn, browser)
+        .then(() => {
+          const t = this.trafficOf(nicId)
+          t.latencyMs = Math.min(t.latencyMs || 15, 20)
+        })
+        .catch(() => {
+          /* cold start is fine */
+        })
+        .finally(() => conn.close())
+    }
   }
 
   /** Warm-start Auto concurrency: bulk floor for large files, then PathMemory if present. */
@@ -427,6 +478,14 @@ export class HttpTransfer implements Transfer {
     if (!this.concurrency || pickedStreams(this.runtime.requestPayload) !== undefined) return
     const { url, totalBytes } = this.runtime.requestPayload
     const keys = this.runtime.state.networks.map((network) => network.id)
+    const multiBulk =
+      totalBytes >= BULK_FILE_BYTES && this.runtime.state.networks.filter((n) => n.enabled).length >= 2
+    // Cap PathMemory teaching. Long transfers never learn standby-inflated peaks (→19 streams).
+    const streamCap = multiBulk
+      ? totalBytes >= LONG_TRANSFER_BYTES
+        ? Math.max(BULK_WARM_STREAMS, BULK_MAX_STREAMS_PER_NETWORK - 2)
+        : BULK_MAX_STREAMS_PER_NETWORK
+      : MAX_STREAMS_PER_NETWORK
     const updates = new Map<string, PathHint>()
     const at = new Date().toISOString()
     for (const network of this.runtime.state.networks) {
@@ -437,7 +496,7 @@ export class HttpTransfer implements Transfer {
       updates.set(pathMemoryId(url, keys, network.id, totalBytes), {
         rate,
         sustained: rate,
-        streams: Math.max(1, Math.min(MAX_STREAMS_PER_NETWORK, streams)),
+        streams: Math.max(1, Math.min(streamCap, streams)),
         gapMs: 0,
         at
       })
@@ -468,7 +527,10 @@ export class HttpTransfer implements Transfer {
         (this.reconciled.get(network.id) !== 'on' || this.liveStreams(network.id).length === 0)
     )
     // Networks may be empty at construct; re-seed bulk / PathMemory as NICs come on.
-    if (joining.length > 0) this.applyPathHints()
+    if (joining.length > 0) {
+      this.applyPathHints()
+      this.kickPreheat()
+    }
 
     const waiting = this.runtime.blocks.filter((block) => block.status === 'pending').length
     const pinned = testStreamsPerNetwork() ?? pickedStreams(this.runtime.requestPayload)
@@ -558,6 +620,7 @@ export class HttpTransfer implements Transfer {
     this.servedLinks.clear()
     this.peakSpeed.clear()
     this.peakStreamsByNetwork.clear()
+    this.preheated.clear()
   }
 
   /** Replaces accepted versions with the download's current requestPayload after a forced link refresh. */
@@ -850,13 +913,15 @@ export class HttpTransfer implements Transfer {
       abortReason: null,
       response: null,
       stalled: false,
-      standby
+      standby,
+      tailBlocks: []
     }
 
     if (work.kind === 'primary') {
       block.status = 'downloading'
       block.interfaceId = chunk.interfaceId
       this.avoidNetworkByBlock.delete(block.index)
+      if (!standby) this.claimTailBlocks(attempt)
     } else if (work.kind === 'hedge') {
       this.hedgesByBlock.set(block.index, (this.hedgesByBlock.get(block.index) ?? 0) + 1)
     } else {
@@ -986,10 +1051,69 @@ export class HttpTransfer implements Transfer {
     this.host.scheduleUpdate()
   }
 
+  /**
+   * Short-tail coalesce: cover following contiguous pending blocks in the same Range without
+   * splicing the array (block.index stays equal to its position). Extends attempt.end past the
+   * first block's length so executeAttempt's file offsets reach into the tail.
+   */
+  private claimTailBlocks(attempt: Attempt): void {
+    const { block } = attempt
+    if (block.rangeEnd === null || attempt.end === null || attempt.startOffset === null) return
+    let pendingBytes = 0
+    for (const b of this.runtime.blocks) {
+      if (b.status === 'pending' && b.rangeEnd !== null) {
+        pendingBytes += b.rangeEnd - b.rangeStart + 1 - b.bytesDownloaded
+      }
+    }
+    // Include this block's remaining so "short tail" matches PB's ≤48 MiB remaining window.
+    const remainingHere = block.rangeEnd - block.rangeStart + 1 - (attempt.startOffset ?? 0)
+    if (pendingBytes + remainingHere > SHORT_TAIL_BYTES) return
+
+    let fileEnd = block.rangeStart + attempt.end - 1
+    const idx = this.runtime.blocks.indexOf(block)
+    if (idx < 0) return
+    for (let i = idx + 1; i < this.runtime.blocks.length; i++) {
+      const next = this.runtime.blocks[i]
+      if (next.status !== 'pending' || next.rangeEnd === null) break
+      if (next.rangeStart !== fileEnd + 1) break
+      next.status = 'downloading'
+      next.interfaceId = attempt.networkId
+      attempt.tailBlocks.push(next)
+      fileEnd = next.rangeEnd
+      attempt.end = fileEnd - block.rangeStart + 1
+    }
+  }
+
+  /** Credits bytes that spilled past the first block into claimTailBlocks() targets. */
+  private advanceTail(attempt: Attempt, chunk: HttpStreamState): void {
+    if (attempt.tailBlocks.length === 0 || attempt.block.rangeEnd === null) return
+    const fileReached =
+      attempt.block.rangeStart + (attempt.startOffset ?? 0) + attempt.networkReceived
+    for (const tail of attempt.tailBlocks) {
+      if (tail.status === 'completed' || tail.rangeEnd === null) continue
+      if (fileReached <= tail.rangeStart) break
+      const into = Math.min(fileReached, tail.rangeEnd + 1) - tail.rangeStart
+      if (into > 0) this.advance(tail, attempt.networkId, into, chunk)
+    }
+  }
+
+  private releaseTailBlocks(attempt: Attempt): void {
+    for (const tail of attempt.tailBlocks) {
+      if (tail.status === 'completed') continue
+      // Incomplete tail goes back to the queue; no attempt map entry was created for it.
+      if (tail.bytesDownloaded <= 0) {
+        tail.status = 'pending'
+        tail.interfaceId = undefined
+      }
+    }
+    attempt.tailBlocks = []
+  }
+
   private onAttemptProgress(chunk: HttpStreamState, attempt: Attempt): void {
     // A split's bytes count once the block's frontier reaches where it started.
     if ((attempt.startOffset ?? 0) > attempt.block.bytesDownloaded) return
     this.advance(attempt.block, attempt.networkId, this.attemptPosition(attempt), chunk)
+    this.advanceTail(attempt, chunk)
   }
 
   /** Moves the block's frontier forward to `position`, crediting what it gains to the network
@@ -1186,6 +1310,12 @@ export class HttpTransfer implements Transfer {
       this.advance(block, attempt.networkId, end, chunk)
     }
     this.settle(block, attempt.networkId)
+    // Short-tail coalesce: credit contiguous blocks covered by the same Range.
+    if (attempt.tailBlocks.length > 0) {
+      this.advanceTail(attempt, chunk)
+      for (const tail of attempt.tailBlocks) this.settle(tail, attempt.networkId)
+      attempt.tailBlocks = []
+    }
     // Its part is in, but the block may not be: it no longer holds it either way.
     if ((block.status as HttpBlockState['status']) !== 'completed') this.goIdle(chunk)
     recomputeAggregates(this.runtime.state, this.runtime.blocks)
@@ -1375,9 +1505,16 @@ export class HttpTransfer implements Transfer {
     this.keepAhead(attempt, this.attemptPosition(attempt))
     if ((this.runtime.state.status as DownloadStatus) === 'downloading') {
       this.settle(block, attempt.networkId)
+      // Credit any tail bytes already written, then return incomplete tails to the queue.
+      if (attempt.tailBlocks.length > 0) {
+        this.advanceTail(attempt, chunk)
+        for (const tail of attempt.tailBlocks) this.settle(tail, attempt.networkId)
+        this.releaseTailBlocks(attempt)
+      }
     } else if (attempt.kind === 'primary' && block.status === 'downloading') {
       // Stopping: every block in flight goes back to the queue anyway.
       block.status = 'pending'
+      this.releaseTailBlocks(attempt)
     }
     if (deliveredNothing) this.avoidNetworkByBlock.set(block.index, attempt.networkId)
     this.goIdle(chunk)

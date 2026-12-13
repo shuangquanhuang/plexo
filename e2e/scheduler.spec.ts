@@ -318,8 +318,9 @@ test.describe('scheduler: racing a slow block', () => {
     expect(pick(s, 1, 'b', 800)).toBe('hedge:0')
     // Same NIC still waits for the full hedge window when another NIC is free.
     const same = state({
-      ...s,
-      streams: [stream(0, 'a', 'downloading', 10), stream(1, 'a', 'pending'), stream(2, 'b', 'pending')]
+      blocks: [block(0, 'downloading', 200), block(1, 'completed')],
+      streams: [stream(0, 'a', 'downloading', 10), stream(1, 'a', 'pending'), stream(2, 'b', 'pending')],
+      attempts: [[0, [stalled]]]
     })
     expect(pick(same, 1, 'a', 800)).toBeUndefined()
   })
