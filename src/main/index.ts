@@ -33,11 +33,46 @@ app.setName('Plexo')
 
 // A closed stdout/stderr (common for a Windows GUI launch) must not turn console writes into
 // uncaught EPIPE crashes — electron-updater and other libs still log during startup.
+function isBrokenPipe(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED'
+}
+
 for (const stream of [process.stdout, process.stderr]) {
   stream?.on?.('error', (error: NodeJS.ErrnoException) => {
-    if (error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') return
+    if (isBrokenPipe(error)) return
     throw error
   })
+}
+
+// Stream 'error' alone is not enough: console.info can throw EPIPE synchronously on write.
+for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) {
+  const original = console[method].bind(console)
+  console[method] = (...args: unknown[]) => {
+    try {
+      original(...args)
+    } catch (error) {
+      if (isBrokenPipe(error)) return
+      throw error
+    }
+  }
+}
+
+for (const stream of [process.stdout, process.stderr]) {
+  if (!stream?.write) continue
+  const write = stream.write.bind(stream)
+  stream.write = ((chunk: unknown, encoding?: unknown, callback?: unknown) => {
+    try {
+      return write(chunk as never, encoding as never, callback as never)
+    } catch (error) {
+      if (isBrokenPipe(error)) {
+        if (typeof encoding === 'function') encoding()
+        else if (typeof callback === 'function') callback()
+        return true
+      }
+      throw error
+    }
+  }) as typeof stream.write
 }
 
 // Each e2e test runs against its own throwaway userData folder (downloads, manifests, settings).

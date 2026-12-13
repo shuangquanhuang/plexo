@@ -20,6 +20,9 @@ let getWindow: () => BrowserWindow | null = () => null
 /** A check the user asked for answers even when there's nothing new. */
 let asked = false
 
+// Before any timer or menu click: default logger is console and throws EPIPE on a closed pipe.
+autoUpdater.logger = null
+
 export function updateState(): UpdateState {
   return state
 }
@@ -44,8 +47,14 @@ function check(byUser = false): void {
   // downloading the whole update again.
   if (status === 'checking' || status === 'downloading' || status === 'ready') return
   if (status === 'error' && !byUser) return
+  // Unpackaged (dev / electron-vite preview): isUpdaterActive is false but still logged — skip.
+  if (!app.isPackaged) {
+    asked = byUser
+    answer('You’re up to date', `Plexo ${app.getVersion()} (development build).`)
+    return
+  }
   asked = byUser
-  // A failure is reported by the 'error' event too. Unpackaged (dev, e2e), this does nothing.
+  // A failure is reported by the 'error' event too.
   autoUpdater.checkForUpdates().catch(() => {})
 }
 
@@ -150,8 +159,6 @@ export function startUpdater(window: () => BrowserWindow | null, autoUpdate: boo
   // never reach it. Off, every build follows Latest, whatever its version. A release marked
   // pre-release on GitHub is never Latest, so it reaches nobody.
   autoUpdater.allowPrerelease = false
-  // Default logger is console. Writing to a closed stdout (packaged GUI, redirected parent)
-  // throws EPIPE synchronously inside isUpdaterActive — an uncaught main-process dialog.
   autoUpdater.logger = null
 
   autoUpdater.on('checking-for-update', () => set({ status: 'checking' }))
