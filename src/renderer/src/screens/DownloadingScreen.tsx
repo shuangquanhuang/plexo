@@ -11,6 +11,7 @@ import { DetailHeader } from '../components/DetailHeader'
 import { ThroughputChart } from '../components/ThroughputChart'
 import { TorrentFiles } from '../components/TorrentFiles'
 import { TorrentBadge } from '../components/TorrentBadge'
+import { DownloadLinkRow } from '../components/DownloadLinkRow'
 import { TruncatedText } from '../components/TruncatedText'
 import { UsenetBadge } from '../components/UsenetBadge'
 import { UsenetServerButton } from '../components/UsenetServerDialog'
@@ -572,6 +573,11 @@ export const DownloadingScreen = memo(function DownloadingScreen({
                 <TooltipContent>Saving to: {download.destinationPath}</TooltipContent>
               </Tooltip>
             </div>
+            {download.url ? (
+              <div className="mt-1.5">
+                <DownloadLinkRow url={download.url} />
+              </div>
+            ) : null}
           </div>
         </div>
         {download.kind === 'torrent' && filesOpen && (

@@ -1,7 +1,7 @@
 import type { DownloadState } from '@shared/types'
 import { Folder } from 'lucide-react'
-import { useState } from 'react'
 import { DetailHeader } from '../components/DetailHeader'
+import { DownloadLinkRow } from '../components/DownloadLinkRow'
 import { TruncatedText } from '../components/TruncatedText'
 import { UsenetServerButton } from '../components/UsenetServerDialog'
 import {
@@ -14,7 +14,6 @@ import {
 } from '../utils/format'
 
 export function ErrorScreen({ download }: { download: DownloadState }): React.JSX.Element {
-  const [copied, setCopied] = useState(false)
   const cancelled = download.status === 'cancelled'
   const knownSize = download.totalBytes > 0
   const percent = knownSize ? formatPercent(download.bytesDownloaded, wantedBytes(download)) : 0
@@ -24,16 +23,6 @@ export function ErrorScreen({ download }: { download: DownloadState }): React.JS
     : download.error
       ? describeError(download.error)
       : 'The download stopped unexpectedly. Try again.'
-
-  const handleCopyUrl = async (): Promise<void> => {
-    try {
-      await navigator.clipboard.writeText(download.url)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
-    } catch {
-      // Ignore clipboard write failures
-    }
-  }
 
   return (
     <div className="flex h-full flex-col bg-background">
@@ -139,19 +128,8 @@ export function ErrorScreen({ download }: { download: DownloadState }): React.JS
             </div>
           </div>
 
-          <div className="flex w-full min-w-0 items-center gap-2 border-t-[0.5px] border-border pt-3">
-            <div className="min-w-0 flex-1 text-left font-mono text-[11px] leading-none text-muted-foreground">
-              <TruncatedText text={download.url} />
-            </div>
-            <button
-              type="button"
-              onClick={handleCopyUrl}
-              className={`min-h-6 shrink-0 border-none bg-transparent px-1 py-0.5 font-mono text-[11px] leading-none ${
-                copied ? 'text-[var(--color-success)]' : 'text-primary'
-              }`}
-            >
-              {copied ? 'Copied' : 'Copy link'}
-            </button>
+          <div className="w-full min-w-0 border-t-[0.5px] border-border pt-3 text-left">
+            <DownloadLinkRow url={download.url} />
           </div>
         </div>
       </div>

@@ -1,5 +1,6 @@
 import type { DownloadState, FinishedDownload, NzbFileState, NzbPostProcess } from '@shared/types'
 import { AlertTriangle, Info } from 'lucide-react'
+import { DownloadLinkRow } from '../components/DownloadLinkRow'
 import { HeroBand } from '../components/HeroBand'
 import { DetailHeader } from '../components/DetailHeader'
 import { ThroughputChart } from '../components/ThroughputChart'
@@ -149,6 +150,11 @@ export function CompleteScreen({
                 ? 'moved or deleted since'
                 : toDisplayPath(dirnameOf(download.destinationPath), homeDir)}
             </div>
+            {download.url ? (
+              <div className="mt-2">
+                <DownloadLinkRow url={download.url} />
+              </div>
+            ) : null}
           </div>
           <div className="flex flex-col items-end gap-[5px]">
             <div className="font-mono text-[9px] leading-none font-medium tracking-[0.16em] text-muted-foreground">
