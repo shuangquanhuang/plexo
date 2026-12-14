@@ -16,6 +16,7 @@ import type {
   ThemeSource
 } from '@shared/types'
 import { create } from 'zustand'
+import { NO_COMBINED_SPEED, sampleCombined, type CombinedSpeed } from '../utils/combinedSpeed'
 
 export type DownloadFilter = 'all' | 'progress' | 'finished' | 'failed'
 
@@ -44,6 +45,8 @@ interface AppStore {
   downloads: Record<string, DownloadState>
   /** Finished downloads, newest first (see main/download/history.ts). */
   history: FinishedDownload[]
+  /** Every running download's speed together, sampled as their updates arrive. */
+  combinedSpeed: CombinedSpeed
   view: View
   downloadFilter: DownloadFilter
   setDownloadFilter: (filter: DownloadFilter) => void
@@ -151,6 +154,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   downloads: {},
   history: [],
+  combinedSpeed: NO_COMBINED_SPEED,
   view: { name: 'list' },
   downloadFilter: 'all',
   setDownloadFilter: (downloadFilter) => set({ downloadFilter }),
@@ -237,7 +241,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const previous = downloads[update.state.id] ?? null
     const download = applyDownloadUpdate(previous, update)
     if (!download || download === previous) return
-    set({ downloads: { ...downloads, [download.id]: download } })
+    const next = { ...downloads, [download.id]: download }
+    set({
+      downloads: next,
+      combinedSpeed: sampleCombined(get().combinedSpeed, Object.values(next), Date.now())
+    })
   },
 
   receiveHistory: (history) => {

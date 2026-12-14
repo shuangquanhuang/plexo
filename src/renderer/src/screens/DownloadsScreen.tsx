@@ -8,6 +8,7 @@ import { ACTION_META, toolbarLabel } from '../components/downloadActionMeta'
 import { MoreActionsMenu } from '../components/MoreActionsMenu'
 import { DownloadFilterMenu } from '../components/DownloadFilterMenu'
 import { CombineDiagram } from '../components/CombineDiagram'
+import { CombinedSpeedBand } from '../components/CombinedSpeedBand'
 import { ScheduleIndicator } from '../components/ScheduleIndicator'
 import { networkStatusText } from '../components/NetworkRow'
 import { scheduleMessage, scheduleWindow } from '@shared/downloadSchedule'
@@ -375,6 +376,8 @@ export function DownloadsScreen(): React.JSX.Element {
         </div>
       )}
 
+      <CombinedSpeedBand />
+
       <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-5">
         {groups.length === 0 &&
           (isSearching ? (
@@ -635,12 +638,7 @@ const DownloadRow = memo(function DownloadRow({
           .join(' · ')
         break
       case 'paused':
-        detail = [
-          wanted > 0 ? `Paused at ${percent}%` : 'Paused',
-          sizes,
-          elapsed,
-          savePath
-        ]
+        detail = [wanted > 0 ? `Paused at ${percent}%` : 'Paused', sizes, elapsed, savePath]
           .filter(Boolean)
           .join(' · ')
         break

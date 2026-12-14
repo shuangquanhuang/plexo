@@ -6,6 +6,7 @@ import { ColorBadge } from '../components/ColorBadge'
 import { CombineDiagram } from '../components/CombineDiagram'
 import { CyclableChip } from '../components/CyclableChip'
 import { HeroBand } from '../components/HeroBand'
+import { BigStat, Dot, InlineStat } from '../components/HeroStats'
 import { NetworkRow } from '../components/NetworkRow'
 import { DetailHeader } from '../components/DetailHeader'
 import { ThroughputChart } from '../components/ThroughputChart'
@@ -40,62 +41,8 @@ import {
   toDisplayPath,
   wantedBytes
 } from '../utils/format'
-import { useFormatSpeed, useFormatSpeedLimit } from '../hooks/useFormatSpeed'
-
-/** Inline "·" separator between adjacent stats. `shrink` pins it at its natural width inside a
- * flex row that might otherwise squeeze it (footer rows), matching each call site's prior style. */
-function Dot(): React.JSX.Element {
-  return <span className="opacity-35">·</span>
-}
-
-function InlineStat({ label, value }: { label: string; value: string }): React.JSX.Element {
-  return (
-    <span>
-      {label} <span className="font-semibold text-foreground">{value}</span>
-    </span>
-  )
-}
-
-/** The hero band's headline figure: a tracked-out label over one big tabular number and its unit. */
-function BigStat({
-  label,
-  value,
-  unit,
-  valueClass,
-  note,
-  aside
-}: {
-  label: string
-  value: string | number
-  unit?: string
-  valueClass: string
-  /** Beside the label, e.g. a warning about what holds the value down. */
-  note?: React.ReactNode
-  /** After the value and its unit, e.g. how much a network that just joined added to it. */
-  aside?: React.ReactNode
-}): React.JSX.Element {
-  return (
-    <>
-      <div className="flex items-center gap-1.5 font-mono text-[10px] leading-none font-medium tracking-[0.2em] text-muted-foreground">
-        {label}
-        {note}
-      </div>
-      <div className="flex items-baseline gap-[7px]">
-        <div
-          className={`font-mono text-[38px] leading-[0.88] font-semibold tracking-[-0.03em] tabular-nums ${valueClass}`}
-        >
-          {value}
-        </div>
-        {unit && (
-          <div className="font-mono text-[12px] leading-none font-medium text-muted-foreground">
-            {unit}
-          </div>
-        )}
-        {aside}
-      </div>
-    </>
-  )
-}
+import { useFormatSpeed } from '../hooks/useFormatSpeed'
+import { useSpeedCap } from '../hooks/useSpeedCap'
 
 /** "+12 MB/s" beside the total speed for a moment after a network joins the download, or
  * "−8 MB/s" after one drops out: the moment the total changed, and why. Always rendered, so it
@@ -163,11 +110,8 @@ export const DownloadingScreen = memo(function DownloadingScreen({
   download: DownloadState
 }): React.JSX.Element {
   const formatSpeed = useFormatSpeed()
-  const formatSpeedLimit = useFormatSpeedLimit()
+  const speedCap = useSpeedCap()
   const homeDir = useAppStore((store) => store.homeDir)
-  const speedLimit = useAppStore((store) => store.speedLimit)
-  const slowMode = useAppStore((store) => store.slowMode)
-  const slowModeSpeed = useAppStore((store) => store.slowModeSpeed)
   const speedHistory = download.speedHistory ?? {}
   const peakSpeedBytesPerSec = download.peakSpeedBytesPerSec
   const networkVisual = useNetworkVisuals()
@@ -209,13 +153,6 @@ export const DownloadingScreen = memo(function DownloadingScreen({
 
   const effectiveSpeed = isPaused ? 0 : download.speedBytesPerSec
   const [speedValue, speedUnit] = formatSpeed(effectiveSpeed).split(' ')
-  // The cap over every download, beside the speed it holds down — slow mode named, so a low
-  // number explains itself.
-  const speedCap = slowMode
-    ? ` · SLOW MODE ${formatSpeedLimit(slowModeSpeed)}`
-    : speedLimit !== undefined
-      ? ` · LIMIT ${formatSpeedLimit(speedLimit)}`
-      : ''
   // Every network is a row, for switching it on or off; the charts draw only those in play.
   const rows = groupByNetwork(download)
   const rowVisuals = rows.map((row) => networkVisual(row.id, row.kind, row.label))
