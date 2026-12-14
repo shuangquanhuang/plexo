@@ -55,7 +55,12 @@ import { rewindBlocks } from './blockProgress'
 import { DownloadFile } from './downloadFile'
 import { compareSamples, HttpTransfer, pickedStreams, splittable } from './httpTransfer'
 import { normalizeEtag } from './fileVersion'
-import { ensureDirectory, pathExists, reserveDestinationPath } from './paths'
+import {
+  ensureDirectory,
+  getDefaultDownloadsDir,
+  pathExists,
+  reserveDestinationPath
+} from './paths'
 import { planBlocks, planDownload, planPieces } from './plan'
 import {
   restoreBlocks,
@@ -1191,6 +1196,34 @@ export class DownloadManager {
         const { pieces, ...state } = runtime.state
         return structuredClone({ seq: runtime.sentUpdates, state, pieces })
       })
+  }
+
+  /** A link added without the window (the CLI): what New download does with its defaults. */
+  async addLink(url: string, options: { dir?: string; name?: string } = {}): Promise<string> {
+    await this.initialization
+    const link = webLink(url)
+    if (!link) throw new Error('That isn’t a link to a file')
+    const probe = await probeUrl(link)
+    if (probe.kind !== 'http') throw new Error('Only a file link can be added this way.')
+    const settings = await loadSettings()
+    const multiChunk = probe.supportsRanges && probe.totalBytes !== null
+    const interfaceIds = (await this.networks.refresh()).map((iface) => iface.id)
+    return this.start({
+      kind: 'http',
+      url: probe.finalUrl,
+      requestedUrl: probe.requestedUrl,
+      destinationDir:
+        options.dir ??
+        settings.defaultDestinationDir ??
+        settings.destinationDir ??
+        getDefaultDownloadsDir(),
+      suggestedFileName: options.name ?? probe.suggestedFileName,
+      totalBytes: probe.totalBytes ?? 0,
+      supportsRanges: multiChunk,
+      interfaceIds,
+      etag: probe.etag,
+      lastModified: probe.lastModified
+    })
   }
 
   async start(requestPayload: StartDownloadRequest): Promise<string> {

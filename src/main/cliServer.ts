@@ -1,15 +1,18 @@
 import { createServer, type Server } from 'node:http'
 import { readFile, writeFile, unlink } from 'node:fs/promises'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
+import { randomBytes } from 'node:crypto'
 import { app } from 'electron'
 import type { DownloadManager } from './download/downloadManager'
 import {
   CLI_PORT_FILE,
+  CLI_TOKEN_HEADER,
   type CliDownloadRow,
   type CliRequest,
   type CliResponse,
   formatCliHelp
 } from '../shared/cliProtocol'
+import { listHistory } from './download/history'
 import { applyDownloadUpdate } from '../shared/downloadUpdate'
 import type { DownloadState } from '../shared/types'
 
@@ -26,8 +29,14 @@ export async function readCliPortFile(): Promise<number | null> {
   }
 }
 
+/** New each launch; only something that can read this user's files can learn it. */
+const token = randomBytes(32).toString('hex')
+
 async function writeCliPortFile(port: number): Promise<void> {
-  await writeFile(portPath(), JSON.stringify({ port, pid: process.pid }), 'utf8')
+  await writeFile(portPath(), JSON.stringify({ port, pid: process.pid, token }), {
+    encoding: 'utf8',
+    mode: 0o600
+  })
 }
 
 async function clearCliPortFile(): Promise<void> {
@@ -46,7 +55,8 @@ function rowOf(state: DownloadState): CliDownloadRow {
     status: state.status,
     bytesDownloaded: state.bytesDownloaded,
     totalBytes: state.totalBytes,
-    percent: percentOf(state)
+    percent: percentOf(state),
+    destinationPath: state.destinationPath
   }
 }
 
@@ -57,7 +67,9 @@ async function activeStates(manager: DownloadManager): Promise<DownloadState[]> 
     .filter((state): state is DownloadState => state !== null)
 }
 
-function resolveTargets(states: DownloadState[], request: CliRequest): DownloadState[] {
+type Target = Pick<DownloadState, 'id' | 'status'> & { resumable?: boolean }
+
+function resolveTargets(states: Target[], request: CliRequest): Target[] {
   if (!request.all) {
     return request.ids.map((id) => {
       const found = states.find((state) => state.id === id)
@@ -88,12 +100,60 @@ function resolveTargets(states: DownloadState[], request: CliRequest): DownloadS
   }
 }
 
+async function addDownload(manager: DownloadManager, request: CliRequest): Promise<CliResponse> {
+  try {
+    const { url, dir, name } = request
+    if (!url) throw new Error('add needs a link.')
+    if (dir !== undefined && !isAbsolute(dir)) throw new Error('--dir must be a full path.')
+    const id = await manager.addLink(url, { dir, name })
+    const added = (await activeStates(manager)).find((state) => state.id === id)
+    const fileName =
+      added?.fileName ?? (await listHistory()).find((entry) => entry.id === id)?.fileName
+    return {
+      ok: true,
+      action: 'add',
+      message: `Added ${fileName ?? url} (${id})`,
+      ids: [id],
+      errors: []
+    }
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error)
+    return {
+      ok: false,
+      action: 'add',
+      message: `Couldn’t add ${request.url}`,
+      ids: [],
+      errors: [{ error: text }]
+    }
+  }
+}
+
 export async function executeCliRequest(
   manager: DownloadManager,
   request: CliRequest
 ): Promise<CliResponse> {
   if (request.action === 'help') {
     return { ok: true, action: 'help', message: formatCliHelp(), ids: [], errors: [] }
+  }
+
+  if (request.action === 'add') return addDownload(manager, request)
+
+  if (request.action === 'history') {
+    const history = (await listHistory()).map((entry) => ({
+      id: entry.id,
+      fileName: entry.fileName,
+      destinationPath: entry.destinationPath,
+      totalBytes: entry.totalBytes,
+      missing: entry.missing === true
+    }))
+    return {
+      ok: true,
+      action: 'history',
+      message: `${history.length} finished download(s).`,
+      ids: history.map((row) => row.id),
+      history,
+      errors: []
+    }
   }
 
   const states = await activeStates(manager)
@@ -111,9 +171,14 @@ export async function executeCliRequest(
   }
 
   const errors: CliResponse['errors'] = []
-  let targets: DownloadState[] = []
+  let targets: Pick<DownloadState, 'id' | 'status'>[] = []
   try {
-    targets = resolveTargets(states, request)
+    // A finished one, from history, can be removed too.
+    const finished =
+      request.action === 'remove' && !request.all
+        ? (await listHistory()).map((entry) => ({ id: entry.id, status: entry.status }))
+        : []
+    targets = resolveTargets([...states, ...finished], request)
   } catch (error) {
     const id = (error as { id?: string }).id
     return {
@@ -135,6 +200,8 @@ export async function executeCliRequest(
         else manager.resume(target.id)
       } else if (request.action === 'stop') {
         await manager.cancel(target.id)
+      } else if (request.action === 'remove') {
+        await manager.remove(target.id, { deleteFile: request.deleteFile })
       }
       done.push(target.id)
     } catch (error) {
@@ -145,8 +212,9 @@ export async function executeCliRequest(
     }
   }
 
-  const verb =
-    request.action === 'pause' ? 'Paused' : request.action === 'start' ? 'Started' : 'Stopped'
+  const verb = { pause: 'Paused', start: 'Started', stop: 'Stopped', remove: 'Removed' }[
+    request.action
+  ]
   const message =
     done.length === 0
       ? `No downloads to ${request.action}.`
@@ -180,6 +248,11 @@ export async function startCliServer(manager: DownloadManager): Promise<number> 
     }
     if (req.method !== 'POST' || req.url !== '/cli') {
       res.writeHead(404)
+      res.end()
+      return
+    }
+    if (req.headers[CLI_TOKEN_HEADER] !== token) {
+      res.writeHead(401)
       res.end()
       return
     }
