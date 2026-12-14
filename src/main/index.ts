@@ -23,6 +23,14 @@ import {
 import { startUpdater } from './updater'
 import { testKnobs } from './testKnobs'
 import type { DownloadManager } from './download/downloadManager'
+import { runCliClient } from './cliClient'
+import { executeCliRequest, startCliServer } from './cliServer'
+import {
+  cliTokensFromArgv,
+  formatCliText,
+  parseCliRequest,
+  type CliRequest
+} from '../shared/cliProtocol'
 
 import { observeExit, reportFailure, setReporting } from './reporting'
 
@@ -78,9 +86,42 @@ for (const stream of [process.stdout, process.stderr]) {
 // Each e2e test runs against its own throwaway userData folder (downloads, manifests, settings).
 if (testKnobs.userDataDir) app.setPath('userData', testKnobs.userDataDir)
 
+const cliTokens = cliTokensFromArgv(process.argv)
+const pendingCli: CliRequest | { error: string } | null = cliTokens
+  ? parseCliRequest(cliTokens)
+  : null
+
 // One Plexo at a time (per userData folder, so parallel e2e runs each have their own): a second
 // launch — a magnet link clicked, a .torrent opened — hands its link to the first and exits.
-if (!app.requestSingleInstanceLock()) app.exit(0)
+// A `--cli …` second launch talks to the first over localhost and prints the result.
+const gotSingletonLock = app.requestSingleInstanceLock()
+if (!gotSingletonLock) {
+  void (async () => {
+    try {
+      if (!pendingCli) {
+        app.exit(0)
+        return
+      }
+      if ('error' in pendingCli) {
+        try {
+          process.stderr.write(`${pendingCli.error}\n`)
+        } catch {
+          /* closed stderr */
+        }
+        app.exit(2)
+        return
+      }
+      app.exit(await runCliClient(pendingCli))
+    } catch (error) {
+      try {
+        process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
+      } catch {
+        /* closed stderr */
+      }
+      app.exit(1)
+    }
+  })()
+}
 
 let mainWindow: BrowserWindow | null = null
 let downloadManager: DownloadManager | null = null
@@ -126,23 +167,29 @@ function offer(candidate: string): void {
 }
 
 // A plexo:// link from the browser extension arrives here too, with no link in it.
-app.on('second-instance', (_event, argv) => {
-  const link = linkFromArgs(argv)
-  if (link) return offer(link)
-  bringForward(ensureWindow())
-})
-// macOS hands links over as events, and may do so before the app is ready.
-app.on('open-url', (event, url) => {
-  event.preventDefault()
-  offer(url)
-})
-app.on('open-file', (event, path) => {
-  event.preventDefault()
-  offer(path)
-})
-// Windows and Linux put the first launch's link on its command line.
-const launchLink = linkFromArgs(process.argv)
-if (launchLink) offer(launchLink)
+if (gotSingletonLock) {
+  app.on('second-instance', (_event, argv) => {
+    // CLI second instances handle themselves (see lock check above) and exit; ignore them here.
+    if (cliTokensFromArgv(argv)) return
+    const link = linkFromArgs(argv)
+    if (link) return offer(link)
+    bringForward(ensureWindow())
+  })
+  // macOS hands links over as events, and may do so before the app is ready.
+  app.on('open-url', (event, url) => {
+    event.preventDefault()
+    offer(url)
+  })
+  app.on('open-file', (event, path) => {
+    event.preventDefault()
+    offer(path)
+  })
+  // Windows and Linux put the first launch's link on its command line (not a --cli invocation).
+  if (!cliTokens) {
+    const launchLink = linkFromArgs(process.argv)
+    if (launchLink) offer(launchLink)
+  }
+}
 
 /** The Windows/Linux window controls, in the title bar's colors (main.css's --bg-secondary and
  * --text) for the theme in use, at its height. */
@@ -258,6 +305,8 @@ function createWindow(): void {
 }
 
 app.whenReady().then(async () => {
+  if (!gotSingletonLock) return
+
   observeExit()
   await setReporting((await loadSettings()).v1ErrorReporting === true)
   electronApp.setAppUserModelId('com.plexo.app')
@@ -287,6 +336,7 @@ app.whenReady().then(async () => {
   })
 
   downloadManager = registerIpcHandlers(() => mainWindow)
+  await startCliServer(downloadManager)
   void startBridge({
     manager: downloadManager,
     offer: (link) => offerLink(link, ensureWindow())
@@ -306,6 +356,24 @@ app.whenReady().then(async () => {
   createWindow()
   if (testKnobs.hideWindow) app.dock?.hide()
   startUpdater(() => mainWindow, (await loadSettings()).autoUpdate !== false)
+
+  if (pendingCli) {
+    if ('error' in pendingCli) {
+      try {
+        process.stderr.write(`${pendingCli.error}\n`)
+      } catch {
+        /* closed stderr */
+      }
+    } else {
+      const result = await executeCliRequest(downloadManager, pendingCli)
+      const text = pendingCli.json ? JSON.stringify(result, null, 2) : formatCliText(result)
+      try {
+        process.stdout.write(`${text}\n`)
+      } catch {
+        /* closed stdout */
+      }
+    }
+  }
 
   app.on('activate', function () {
     if (mainWindow && !mainWindow.isDestroyed()) {
