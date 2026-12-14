@@ -95,6 +95,7 @@ import {
   unwantedBytes,
   updateSpeeds,
   updateTimeLeft,
+  wakeThenYield,
   type TransferHost,
   type HttpTransferTarget,
   type NzbTransferTarget,
@@ -2344,7 +2345,7 @@ export class DownloadManager {
       runtime.state.status === 'downloading' &&
       unitsOf(runtime).some((unit) => !isDone(unit))
     ) {
-      await new Promise<void>((resolve, reject) => {
+      const tickOrWorker = new Promise<void>((resolve, reject) => {
         wake = { resolve, reject }
         for (const worker of runtime.transfer.running()) {
           if (watched.has(worker)) continue
@@ -2356,6 +2357,7 @@ export class DownloadManager {
         }
         void delay(TICK_MS, signal).then(resolve)
       })
+      await wakeThenYield(tickOrWorker)
       if ((runtime.state.status as DownloadStatus) !== 'downloading') break
       const now = Date.now()
       // The only place speeds are read: on this clock, never as bytes arrive (see Meter).

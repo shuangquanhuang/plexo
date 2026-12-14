@@ -6,6 +6,7 @@ import {
   DISK_STALLED_MS,
   DiskWatch,
   RECOVER_MS,
+  STANDBY_HOLD_MS,
   BULK_MAX_STREAMS_PER_NETWORK,
   BULK_START_CAP,
   BULK_WARM_STREAMS,
@@ -15,6 +16,7 @@ import {
   type Action,
   type NetworkSnapshot
 } from '../src/main/download/concurrency'
+import { wakeThenYield } from '../src/main/download/transfer'
 
 // M. How many streams each network runs. The controller is pure, so each rule is checked against
 // the exact situation it is for.
@@ -443,14 +445,59 @@ test.describe('speed-aware growth (LaneControl-style)', () => {
         spareWork: 10
       })
     ).toEqual([{ kind: 'add', networkId: 'a', count: 1 }])
-    // Not stalled any more: the spare retires.
+    // Not stalled any more: the spare retires, once it has had its hold.
     expect(
       controller.tick({
-        now: 1,
+        now: STANDBY_HOLD_MS,
         networks: [network('a', 9, { stalled: false, bytesPerSec: 1 })],
         spareWork: 10
       })
     ).toEqual([{ kind: 'retire', networkId: 'a', count: 1 }])
+  })
+
+  test('a spare is not taken back the moment it has claimed the waiting block', () => {
+    // At the end of a download the spare claims the only waiting block, so the network no longer
+    // reads as stalled. Retiring it then hands the block back and stalls the other network, which
+    // adds a spare of its own: two networks trading one forever, without a pause for I/O.
+    const controller = new ConcurrencyController(MAX, true, () => 4)
+    const tick = (now: number, a: [number, boolean], b: [number, boolean]): Action[] =>
+      controller.tick({
+        now,
+        networks: [
+          network('a', a[0], { answered: 4, stalled: a[1], bytesPerSec: 1 }),
+          network('b', b[0], { answered: 4, stalled: b[1], bytesPerSec: 1 })
+        ],
+        spareWork: 1
+      })
+    expect(tick(0, [4, false], [4, true])).toEqual([{ kind: 'add', networkId: 'b', count: 1 }])
+    expect(tick(1, [4, false], [5, false])).toEqual([])
+    expect(tick(STANDBY_HOLD_MS - 1, [4, false], [5, false])).toEqual([])
+    expect(tick(STANDBY_HOLD_MS, [4, false], [5, false])).toEqual([
+      { kind: 'retire', networkId: 'b', count: 1 }
+    ])
+  })
+
+  test('a server refusing a spare has it back at once', () => {
+    const controller = new ConcurrencyController(MAX, true, () => 4)
+    controller.tick({
+      now: 0,
+      networks: [network('a', 4, { stalled: true, bytesPerSec: 1 })],
+      spareWork: 1
+    })
+    expect(
+      controller.tick({
+        now: 1,
+        networks: [network('a', 5, { served: 4, refused: 1, bytesPerSec: 1 })],
+        spareWork: 1
+      })
+    ).toEqual([{ kind: 'retire', networkId: 'a', count: 1 }])
+  })
+
+  test('the download loop gives I/O a turn even when it is woken at once', async () => {
+    let ran = false
+    setImmediate(() => (ran = true))
+    await wakeThenYield(Promise.resolve())
+    expect(ran).toBe(true)
   })
 
   test('prefer() raises the warm target from PathMemory', () => {
@@ -506,10 +553,15 @@ test.describe('speed-aware growth (LaneControl-style)', () => {
 
   test('longTransfer freezes all climb once at the warm floor', () => {
     const mib = 1024 * 1024
-    const controller = new ConcurrencyController(BULK_MAX_STREAMS_PER_NETWORK, true, () => Infinity, {
-      softFreeze: true,
-      longTransfer: true
-    })
+    const controller = new ConcurrencyController(
+      BULK_MAX_STREAMS_PER_NETWORK,
+      true,
+      () => Infinity,
+      {
+        softFreeze: true,
+        longTransfer: true
+      }
+    )
     controller.prefer('a', BULK_WARM_STREAMS, 60 * mib)
     expect(
       controller.tick({

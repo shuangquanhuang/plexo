@@ -43,7 +43,8 @@ import { standbyExtra as hotStandbyExtra } from './pbTuning'
 //   as Personal Bond's LinkShare), applied as a ceiling rather than a separate semaphore.
 // - A network that has gone quiet while work remains (stalled) may hold one spare stream above
 //   its usual ceiling — Standby-style — so a stuck TCP session does not strand the queue. The
-//   spare is temporary and only while the network reports stalled.
+//   spare is temporary: it stays STANDBY_HOLD_MS past the last time the network reported stalled,
+//   since taking the waiting block is itself what ends that report.
 // - Otherwise each network is decided on its own, so one that drops out or comes back never
 //   disturbs the others.
 //
@@ -91,6 +92,10 @@ export const TRIAL_COOLDOWN_TICKS = 4
 /** One temporary stream above the ceiling while the network reports stalled (cold path).
  * Hot paths use standbyExtra() from pbTuning (up to 2). */
 export const STANDBY_EXTRA = 1
+/** How long a spare is kept after its network last read as stalled. Retired at once, it handed the
+ * last block back and stalled the other network, the two trading a spare in a loop that never let
+ * the process read a socket. */
+export const STANDBY_HOLD_MS = 5_000
 /** Past warm, skip +1 trials once this NIC is already moving this fast — more streams then hurt. */
 export const SATURATED_BYTES_PER_SEC = 80 * 1024 * 1024
 /** Stagger +1 trials across NICs so two variables aren't changed in one comparison (PB 0.95 s). */
@@ -221,6 +226,8 @@ interface LaneState {
   saturatedSince: number
   /** Snapshot.now when underperform-past-bestLimit began; null = not in that state. */
   underSince: number | null
+  /** The spare streams granted while stalled, and until when they are not retired. */
+  spare: { extra: number; until: number } | null
 }
 
 export type ConcurrencyOptions = {
@@ -295,8 +302,19 @@ export class ConcurrencyController {
               : STANDBY_EXTRA
           : 0
       const allowed = ceiling + standby
-      if (streams > allowed) {
-        actions.push({ kind: 'retire', networkId: id, count: streams - allowed })
+      // A refusal or a disk that can't keep up takes a spare back at once; otherwise it is held.
+      const hold = laneForStandby.spare
+      if (refusedNow || diskHolds) laneForStandby.spare = null
+      else if (standby > 0) {
+        laneForStandby.spare = {
+          extra: Math.max(standby, hold && now < hold.until ? hold.extra : 0),
+          until: now + STANDBY_HOLD_MS
+        }
+      }
+      const kept = laneForStandby.spare
+      const keep = kept && now < kept.until ? ceiling + kept.extra : allowed
+      if (streams > keep) {
+        actions.push({ kind: 'retire', networkId: id, count: streams - keep })
         this.clearTrial(id)
         continue
       }
@@ -401,7 +419,8 @@ export class ConcurrencyController {
           sustained: 0,
           bestLimit: WARM_STREAMS_PER_NETWORK,
           saturatedSince: 0,
-          underSince: null
+          underSince: null,
+          spare: null
         })
       )
     }

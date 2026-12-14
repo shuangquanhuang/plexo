@@ -304,6 +304,13 @@ export function delay(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
+/** Waits for `woken`, then for the event loop to come round: a download loop woken again and again
+ * by promises alone would otherwise never let a socket be read or a timer fire. */
+export async function wakeThenYield(woken: Promise<unknown>): Promise<void> {
+  await woken
+  await new Promise((resolve) => setImmediate(resolve))
+}
+
 /** Re-derives verified byte counts from HTTP blocks or torrent pieces. */
 export function recomputeAggregates(
   state: DownloadState,
